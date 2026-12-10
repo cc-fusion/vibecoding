@@ -8,6 +8,7 @@
     html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; }
     body { background: #000; color: #fff; font-family: Arial, sans-serif; }
     #application {
+      position: relative;
       display: flex;
       flex-direction: column;
       align-items: center;
@@ -26,15 +27,76 @@
       background: #000;
       border: 1px solid #222;
     }
+    #hotbar {
+      position: fixed;
+      bottom: 20px;
+      left: 50%;
+      transform: translateX(-50%);
+      display: flex;
+      gap: 8px;
+      padding: 8px;
+      background: rgba(15, 15, 18, 0.85);
+      border: 1px solid #333;
+      border-radius: 8px;
+      z-index: 10;
+      user-select: none;
+    }
+    .hotbar-slot {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      min-width: 96px;
+      padding: 8px 12px;
+      background: #18181c;
+      border: 1px solid #333;
+      border-radius: 6px;
+      cursor: pointer;
+      transition: border-color 0.15s, background 0.15s;
+      overflow: hidden;
+    }
+    .hotbar-slot:hover {
+      background: #222228;
+    }
+    .hotbar-slot.active {
+      border-color: #ff4d4d;
+      background: #261a1a;
+      box-shadow: 0 0 10px rgba(255, 77, 77, 0.25);
+    }
+    .slot-key {
+      position: absolute;
+      top: 4px;
+      left: 6px;
+      font-size: 10px;
+      color: #888;
+    }
+    .slot-name {
+      font-size: 13px;
+      font-weight: bold;
+      color: #eee;
+      margin-top: 4px;
+    }
+    .cooldown-overlay {
+      position: absolute;
+      bottom: 0;
+      left: 0;
+      width: 100%;
+      height: 0%;
+      background: rgba(255, 77, 77, 0.25);
+      pointer-events: none;
+    }
   </style>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
 </head>
 <body>
   <div id="application">
     <canvas id="canvas"></canvas>
+    <div id="hotbar"></div>
   </div>
   <script>
     const canvas = document.getElementById("canvas")
+    const hotbarEl = document.getElementById("hotbar")
 
     class Vector {
       constructor(x, y) {
@@ -95,6 +157,30 @@
       ],
     }
 
+    // Add or remove light output tools here; each tracks its own lastShotTime
+    const hotbarItems = [
+      {
+        name: "A",
+        count: 100,
+        spread: 1,
+        speed: 0.02,
+        magnitude: 0.05,
+        cooldown: -1, // = 1000/60 = 16.6666, total power = 0.05/0.0166=3
+        autoFire: true,
+        lastShotTime: -Infinity,
+      },
+      {
+        name: "B",
+        count: 100,
+        spread: 0.005,
+        speed: 0.02,
+        magnitude: 0.1,
+        cooldown: 350, // total power = 0.1/0.35 = 0.28
+        autoFire: true,
+        lastShotTime: -Infinity,
+      },
+    ]
+
     let player = {
       pos: new Vector(game.width / 2, game.height / 2),
       prevPos: new Vector(game.width / 2, game.height / 2),
@@ -102,22 +188,67 @@
       speed: 0.005,
       radius: 0.02,
       maxBrightness: 0.55,
-      /*laserConfig: {
-        count: 20,
-        spread: 0.01,
-        magnitude: 0.05,
-        speed: 0.02,
-      },*/
-      laserConfig: {
-        count: 100,
-        spread: 0.1,
-        magnitude: 0.05,
-        speed: 0.02,
-      },
+      hp: 100,
+      maxHp: 100,
+      selectedSlot: 0,
+      get laserConfig() {
+        return hotbarItems[this.selectedSlot]
+      }
+    }
+
+    const slotElements = []
+
+    function renderHotbar() {
+      hotbarEl.innerHTML = ""
+      slotElements.length = 0
+
+      hotbarItems.forEach((item, index) => {
+        const slot = document.createElement("div")
+        slot.className = "hotbar-slot" + (index === player.selectedSlot ? " active" : "")
+        slot.innerHTML = `
+          <span class="slot-key">${index + 1}</span>
+          <span class="slot-name">${item.name}</span>
+          <div class="cooldown-overlay"></div>
+        `
+        slot.addEventListener("mousedown", (e) => {
+          e.stopPropagation()
+          selectHotbarSlot(index)
+        })
+        hotbarEl.appendChild(slot)
+        slotElements.push({
+          root: slot,
+          overlay: slot.querySelector(".cooldown-overlay"),
+        })
+      })
+    }
+
+    function selectHotbarSlot(index) {
+      if (index < 0 || index >= hotbarItems.length) return
+      player.selectedSlot = index
+      slotElements.forEach((el, i) => {
+        el.root.classList.toggle("active", i === index)
+      })
+    }
+
+    function updateHotbarUI(now) {
+      for (let i = 0; i < hotbarItems.length; i++) {
+        const item = hotbarItems[i]
+        const overlay = slotElements[i]?.overlay
+        if (!overlay) continue
+
+        if (item.cooldown > 0) {
+          const elapsed = now - item.lastShotTime
+          const remaining = Math.max(0, 1 - elapsed / item.cooldown)
+          overlay.style.height = `${remaining * 100}%`
+        } else {
+          overlay.style.height = "0%"
+        }
+      }
     }
 
     const MAX_BARRIERS = 32
     const MAX_LASERS = 65536
+    const MAX_ENEMIES = 32
 
     const laserX = new Float32Array(MAX_LASERS)
     const laserY = new Float32Array(MAX_LASERS)
@@ -128,6 +259,28 @@
     const laserMag = new Float32Array(MAX_LASERS)
     let activeLasers = 0
     let ringHead = 0
+    const enemies = [
+      { pos: new Vector(2.15, 2.2), speed: 0.0018, radius: 0.02, hp: 100, maxHp: 100, damage: 0.35 },
+      { pos: new Vector(2.85, 2.75), speed: 0.0018, radius: 0.02, hp: 100, maxHp: 100, damage: 0.35 },
+      { pos: new Vector(2.8, 2.15), speed: 0.0018, radius: 0.02, hp: 100, maxHp: 100, damage: 0.35 },
+    ]
+
+    function spawnEnemy() {
+      if (enemies.length >= MAX_ENEMIES) return
+      const angle = Math.random() * Math.PI * 2
+      const dist = 0.65 + Math.random() * 0.25
+      const ex = Math.max(0.1, Math.min(game.width - 0.1, player.pos.x + Math.cos(angle) * dist))
+      const ey = Math.max(0.1, Math.min(game.height - 0.1, player.pos.y + Math.sin(angle) * dist))
+      enemies.push({
+        pos: new Vector(ex, ey),
+        speed: 0.0018,
+        radius: 0.02,
+        hp: 100,
+        maxHp: 100,
+        damage: 0.35,
+      })
+    }
+
 
     let keys = {}
     let mouse = { clientX: 0, clientY: 0, down: false }
@@ -150,6 +303,8 @@
     const uBarrierGeom = Array.from({ length: MAX_BARRIERS }, () => new THREE.Vector4())
     const uBarrierProps = Array.from({ length: MAX_BARRIERS }, () => new THREE.Vector4())
     const uBarrierTrig = Array.from({ length: MAX_BARRIERS }, () => new THREE.Vector2())
+    const uEnemyGeom = Array.from({ length: MAX_ENEMIES }, () => new THREE.Vector3())
+    const uEnemyHp = new Float32Array(MAX_ENEMIES)
 
     const vertexShader = `
       varying vec2 vUv;
@@ -167,12 +322,17 @@
       uniform vec2 uCam;
       uniform vec2 uPlayerPos;
       uniform float uPlayerRadius;
+      uniform float uPlayerHpFrac;
       uniform float uMaxBrightness;
 
       uniform int uBarrierCount;
       uniform vec4 uBarrierGeom[${MAX_BARRIERS}];   // xy = pos, z = halfWidth, w = halfHeight
       uniform vec4 uBarrierProps[${MAX_BARRIERS}];  // x = rotation, y = reflectiveness, z = transparency, w = roughness
       uniform vec2 uBarrierTrig[${MAX_BARRIERS}];   // x = cos(rot), y = sin(rot)
+
+      uniform int uEnemyCount;
+      uniform vec3 uEnemyGeom[${MAX_ENEMIES}];      // xy = pos, z = radius
+      uniform float uEnemyHp[${MAX_ENEMIES}];       // normalized hp [0..1]
 
       struct Hit {
         bool hit;
@@ -181,6 +341,18 @@
         vec2 normal;
         int index;
       };
+      vec3 drawHealthBar(vec3 baseCol, vec2 worldPos, vec2 anchorPos, float radius, float hpFrac, float vis) {
+        if (vis <= 0.0) return baseCol;
+        vec2 barSize = vec2(0.056, 0.0075);
+        vec2 barCenter = anchorPos + vec2(0.0, -(radius + 0.016));
+        vec2 rel = worldPos - barCenter;
+        if (abs(rel.x) > barSize.x * 0.5 || abs(rel.y) > barSize.y * 0.5) return baseCol;
+        float u = (rel.x + barSize.x * 0.5) / barSize.x;
+        vec3 fillCol = mix(vec3(0.95, 0.2, 0.15), vec3(0.2, 0.9, 0.35), hpFrac);
+        vec3 barCol = u <= hpFrac ? fillCol : vec3(0.12, 0.12, 0.14);
+        return mix(baseCol, barCol, 0.9 * vis);
+      }
+
 
       vec2 rotateCached(vec2 v, vec2 cs) {
         return vec2(v.x * cs.x - v.y * cs.y, v.x * cs.y + v.y * cs.x);
@@ -401,7 +573,7 @@
         float light = limitBrightness(rawLight, uMaxBrightness);
         vec3 col = vec3(1.0, 0.94, 0.80) * light;
 
-                for (int i = 0; i < ${MAX_BARRIERS}; i++) {
+        for (int i = 0; i < ${MAX_BARRIERS}; i++) {
           if (i >= uBarrierCount) break;
 
           vec4 geom = uBarrierGeom[i];
@@ -415,7 +587,7 @@
           vec2 localPos = rotateInvCached(worldPos - geom.xy, cs);
           vec2 d = abs(localPos) - geom.zw;
 
-                    if (d.x <= 0.0 && d.y <= 0.0) {
+          if (d.x <= 0.0 && d.y <= 0.0) {
             if (length(worldPos - uPlayerPos) > 1.45) {
               break;
             }
@@ -459,11 +631,23 @@
               col = mix(col, finalBarrierCol, mix(alpha, visibility, borderMask));
             }
           }
-
-
         }
-
-
+        // Render enemies (only visible when illuminated by player light)
+        for (int i = 0; i < ${MAX_ENEMIES}; i++) {
+          if (i >= uEnemyCount) break;
+          vec3 eGeom = uEnemyGeom[i];
+          float eLight = limitBrightness(computePixelLighting(eGeom.xy, 0.0), uMaxBrightness);
+          float eVis = smoothstep(0.005, 0.08, eLight);
+          if (eVis > 0.0) {
+            float eDist = length(worldPos - eGeom.xy);
+            if (eDist < eGeom.z) {
+              float aa = smoothstep(eGeom.z, eGeom.z - 0.0015, eDist);
+              vec3 enemyCol = vec3(1.0, 0.28, 0.25) * (0.25 + eLight * 1.4);
+              col = mix(col, enemyCol, aa * eVis);
+            }
+            col = drawHealthBar(col, worldPos, eGeom.xy, eGeom.z, uEnemyHp[i], eVis);
+          }
+        }
         float playerDist = length(worldPos - uPlayerPos);
         if (playerDist < uPlayerRadius) {
           float aa = smoothstep(uPlayerRadius, uPlayerRadius - 0.0015, playerDist);
@@ -479,11 +663,15 @@
         uCam: { value: new THREE.Vector2() },
         uPlayerPos: { value: new THREE.Vector2() },
         uPlayerRadius: { value: player.radius },
+        uPlayerHpFrac: { value: 1.0 },
         uMaxBrightness: { value: player.maxBrightness },
         uBarrierCount: { value: 0 },
         uBarrierGeom: { value: uBarrierGeom },
         uBarrierProps: { value: uBarrierProps },
         uBarrierTrig: { value: uBarrierTrig },
+        uEnemyCount: { value: 0 },
+        uEnemyGeom: { value: uEnemyGeom },
+        uEnemyHp: { value: uEnemyHp },
       },
       vertexShader,
       fragmentShader,
@@ -681,15 +869,28 @@
       }
     }
 
-    function shootLasers() {
+    function tryShoot() {
+      const tool = player.laserConfig
+      if (!tool) return
+
+      const now = performance.now()
+      const cooldown = tool.cooldown
+
+      if (cooldown <= 0 || now - tool.lastShotTime >= cooldown) {
+        shootLasers(tool)
+        tool.lastShotTime = now
+      }
+    }
+
+    function shootLasers(tool) {
       const rect = canvas.getBoundingClientRect()
       const cam = getCamera()
       const targetX = cam.x + (mouse.clientX - rect.left) / rect.width
       const targetY = cam.y + (mouse.clientY - rect.top) / rect.height
-      const count = player.laserConfig.count
-      const spread = player.laserConfig.spread
-      const speed = player.laserConfig.speed
-      const magPerLaser = Math.min(1.0, (player.laserConfig.magnitude / count) * 1000.0)
+      const count = tool.count
+      const spread = tool.spread
+      const speed = tool.speed
+      const magPerLaser = Math.min(1.0, (tool.magnitude / count) * 1000.0)
 
       const curX = player.pos.x
       const curY = player.pos.y
@@ -734,15 +935,27 @@
     function initListeners() {
       addEventListener("keydown", (e) => {
         keys[e.key.toLowerCase()] = true
+
+        // Number keys 1–9 select hotbar slots
+        const slotIndex = parseInt(e.key, 10) - 1
+        if (!Number.isNaN(slotIndex) && slotIndex >= 0 && slotIndex < hotbarItems.length) {
+          selectHotbarSlot(slotIndex)
+        }
       })
       addEventListener("keyup", (e) => {
         keys[e.key.toLowerCase()] = false
+      })
+      window.addEventListener("wheel", (e) => {
+        if (hotbarItems.length <= 1) return
+        const dir = e.deltaY > 0 ? 1 : -1
+        const next = (player.selectedSlot + dir + hotbarItems.length) % hotbarItems.length
+        selectHotbarSlot(next)
       })
       window.addEventListener("mousedown", (e) => {
         mouse.clientX = e.clientX
         mouse.clientY = e.clientY
         mouse.down = true
-        shootLasers()
+        tryShoot()
       })
       window.addEventListener("mousemove", (e) => {
         mouse.clientX = e.clientX
@@ -753,7 +966,58 @@
       })
     }
 
-        function updatePlayer() {
+    function resolveEntityCollisions(pos, radius) {
+      const r = radius
+      const rSq = r * r
+      const objs = game.objects
+
+      // Run multiple iterations so entities don't get pushed through an adjacent wall in corners
+      for (let iter = 0; iter < 3; iter++) {
+        for (let i = 0; i < objs.length; i++) {
+          const b = objs[i]
+          const dx = pos.x - b.pos.x
+          const dy = pos.y - b.pos.y
+
+          // Transform entity center into barrier's local space
+          const localX = dx * b.cosNeg - dy * b.sinNeg
+          const localY = dx * b.sinNeg + dy * b.cosNeg
+
+          // Find closest point on the axis-aligned box to the entity center
+          const closestX = Math.max(-b.hw, Math.min(b.hw, localX))
+          const closestY = Math.max(-b.hh, Math.min(b.hh, localY))
+
+          const distX = localX - closestX
+          const distY = localY - closestY
+          const distSq = distX * distX + distY * distY
+
+          if (distSq < rSq) {
+            let pushLocalX = 0
+            let pushLocalY = 0
+
+            if (distSq > 1e-12) {
+              const dist = Math.sqrt(distSq)
+              const overlap = r - dist
+              pushLocalX = (distX / dist) * overlap
+              pushLocalY = (distY / dist) * overlap
+            } else {
+              const penX = b.hw - Math.abs(localX)
+              const penY = b.hh - Math.abs(localY)
+              if (penX < penY) {
+                pushLocalX = (localX >= 0 ? 1 : -1) * (penX + r)
+              } else {
+                pushLocalY = (localY >= 0 ? 1 : -1) * (penY + r)
+              }
+            }
+
+            // Rotate push vector back to world space and apply
+            pos.x += pushLocalX * b.cosPos - pushLocalY * b.sinPos
+            pos.y += pushLocalX * b.sinPos + pushLocalY * b.cosPos
+          }
+        }
+      }
+    }
+
+    function updatePlayer() {
       // Record position before movement
       player.prevPos.x = player.pos.x
       player.prevPos.y = player.pos.y
@@ -764,13 +1028,69 @@
       if (keys["s"] || keys["arrowdown"]) player.vel.y += 1
       if (keys["a"] || keys["arrowleft"]) player.vel.x -= 1
       if (keys["d"] || keys["arrowright"]) player.vel.x += 1
+
       player.vel.norm().multiplyScalar(player.speed)
       player.pos.add(player.vel)
+
+      // Resolve barrier collisions before clamping to world bounds
+      resolveEntityCollisions(player.pos, player.radius)
+
       player.pos.x = Math.max(player.radius, Math.min(game.width - player.radius, player.pos.x))
       player.pos.y = Math.max(player.radius, Math.min(game.height - player.radius, player.pos.y))
-      if (mouse.down) shootLasers()
-    }
 
+      if (mouse.down && player.laserConfig?.autoFire) {
+        tryShoot()
+      }
+    }
+    function updateEnemies() {
+      for (let i = enemies.length - 1; i >= 0; i--) {
+        const e = enemies[i]
+        if (e.hp <= 0) {
+          enemies.splice(i, 1)
+          spawnEnemy()
+          continue
+        }
+
+        const dx = player.pos.x - e.pos.x
+        const dy = player.pos.y - e.pos.y
+        const dist = Math.hypot(dx, dy)
+
+        if (dist > 1e-6) {
+          e.pos.x += (dx / dist) * e.speed
+          e.pos.y += (dy / dist) * e.speed
+        }
+
+        // Separate from other enemies
+        for (let j = 0; j < enemies.length; j++) {
+          if (i === j) continue
+          const other = enemies[j]
+          const sdx = e.pos.x - other.pos.x
+          const sdy = e.pos.y - other.pos.y
+          const sdist = Math.hypot(sdx, sdy)
+          const minDist = e.radius + other.radius
+          if (sdist < minDist && sdist > 1e-6) {
+            const push = (minDist - sdist) * 0.5
+            e.pos.x += (sdx / sdist) * push
+            e.pos.y += (sdy / sdist) * push
+          }
+        }
+
+        resolveEntityCollisions(e.pos, e.radius)
+        e.pos.x = Math.max(e.radius, Math.min(game.width - e.radius, e.pos.x))
+        e.pos.y = Math.max(e.radius, Math.min(game.height - e.radius, e.pos.y))
+
+        // Damage player on contact and respawn player if defeated
+        const contactDist = Math.hypot(player.pos.x - e.pos.x, player.pos.y - e.pos.y)
+        if (contactDist < player.radius + e.radius) {
+          player.hp = Math.max(0, player.hp - e.damage)
+          if (player.hp <= 0) {
+            player.hp = player.maxHp
+            player.pos.x = game.width / 2
+            player.pos.y = game.height / 2
+          }
+        }
+      }
+    }
 
     function removeLaserSwap(i) {
       activeLasers--
@@ -784,6 +1104,22 @@
         laserMag[i] = laserMag[activeLasers]
       }
       if (ringHead >= activeLasers) ringHead = 0
+    }
+    function intersectRayCircle(ox, oy, vx, vy, cx, cy, r, maxT) {
+      const fx = ox - cx
+      const fy = oy - cy
+      const a = vx * vx + vy * vy
+      if (a < 1e-12) return -1
+      const b = 2 * (fx * vx + fy * vy)
+      const c = fx * fx + fy * fy - r * r
+      const disc = b * b - 4 * a * c
+      if (disc < 0) return -1
+      const sqrtDisc = Math.sqrt(disc)
+      const t1 = (-b - sqrtDisc) / (2 * a)
+      const t2 = (-b + sqrtDisc) / (2 * a)
+      if (t1 >= 0 && t1 <= maxT) return t1
+      if (t2 >= 0 && t2 <= maxT) return t2
+      return -1
     }
 
     function updateLasers() {
@@ -884,6 +1220,25 @@
           }
         }
 
+        // Check swept laser segment against enemies up to bestT (before any barrier hit)
+        let hitEnemyIndex = -1
+        let enemyT = bestT
+        for (let eIdx = 0; eIdx < enemies.length; eIdx++) {
+          const e = enemies[eIdx]
+          const tHit = intersectRayCircle(curX, curY, vx, vy, e.pos.x, e.pos.y, e.radius, enemyT)
+          if (tHit >= 0 && tHit <= enemyT) {
+            enemyT = tHit
+            hitEnemyIndex = eIdx
+          }
+        }
+
+        if (hitEnemyIndex !== -1) {
+          enemies[hitEnemyIndex].hp -= laserMag[i] * 8.0
+          removeLaserSwap(i)
+          continue
+        }
+
+
         if (hitIndex !== -1) {
           const b = objs[hitIndex]
           const hitX = curX + vx * bestT
@@ -967,6 +1322,7 @@
       const cam = getCamera()
       material.uniforms.uCam.value.set(cam.x, cam.y)
       material.uniforms.uPlayerPos.value.set(player.pos.x, player.pos.y)
+      material.uniforms.uPlayerHpFrac.value = Math.max(0, player.hp / player.maxHp)
       material.uniforms.uMaxBrightness.value = player.maxBrightness
 
       const bCount = Math.min(game.objects.length, MAX_BARRIERS)
@@ -976,6 +1332,13 @@
         uBarrierGeom[i].set(b.pos.x, b.pos.y, b.hw, b.hh)
         uBarrierProps[i].set(b.rotation, b.reflectiveness, b.transparency, b.roughness)
         uBarrierTrig[i].set(b.cosPos, b.sinPos)
+      }
+      const eCount = Math.min(enemies.length, MAX_ENEMIES)
+      material.uniforms.uEnemyCount.value = eCount
+      for (let i = 0; i < eCount; i++) {
+        const e = enemies[i]
+        uEnemyGeom[i].set(e.pos.x, e.pos.y, e.radius)
+        uEnemyHp[i] = Math.max(0, e.hp / e.maxHp)
       }
 
       laserMaterial.uniforms.uCam.value.set(cam.x, cam.y)
@@ -997,9 +1360,21 @@
       laserGeometry.setDrawRange(0, activeLasers * 2)
     }
 
-    function animate() {
+    const targetFPS = 60;
+    const fpsInterval = 1000 / targetFPS;
+    let lastFrameTime = performance.now();
+
+    function animate(currentTime) {
+      requestAnimationFrame(animate);
+
+      const elapsed = currentTime - lastFrameTime;
+      if (elapsed < fpsInterval) return;
+
+      lastFrameTime = currentTime - (elapsed % fpsInterval);
       updatePlayer()
+      updateEnemies()
       updateLasers()
+      updateHotbarUI(currentTime)
       syncUniforms()
 
       // 1. Render base scene (2D lighting + barriers + player) to screen
@@ -1043,10 +1418,9 @@
         renderer.setRenderTarget(null)
         renderer.render(postScene, camera)
       }
-
-      requestAnimationFrame(animate)
     }
 
+    renderHotbar()
     initListeners()
     requestAnimationFrame(animate)
   </script>
