@@ -2,7 +2,7 @@
 <html>
 <head>
   <meta charset="UTF-8">
-  <title>GPU 2D Raycasting (Three.js Optimized)</title>
+  <title>GPU 2D Raycasting (Three.js + Dual-Kawase HDR Bloom)</title>
   <style>
     * { box-sizing: border-box; }
     html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; }
@@ -86,25 +86,34 @@
       width: 5,
       height: 5,
       objects: [
-        new Barrier(0.1, 0.85, 0.05, 0.02, new Vector(2.3, 2.3), 0.24, 0.03, 0.4),
-        new Barrier(0.1, 0.15, 0.75, 0.18, new Vector(2.7, 2.5), 0.03, 0.36, -0.2),
-        new Barrier(0.85, 0.1, 0.05, 0.4, new Vector(2.5, 2.8), 0.4, 0.04, 0),
-        new Barrier(0.15, 0.75, 0.1, 0.08, new Vector(2.2, 2.75), 0.22, 0.03, -0.6),
+        new Barrier(0.5, 0.8, 0, 0, new Vector(2.3, 2.3), 0.24, 0.03, 0.4), // clear mirror
+        new Barrier(0, 0.08, 0.87, 0, new Vector(2.7, 2.5), 0.03, 0.36, -0.2), // clear glass
+        new Barrier(0.7, 0.3, 0, 0.4, new Vector(2.5, 2.8), 0.4, 0.04, 0), // concrete
+        new Barrier(0.15, 0.85, 0, 0.55, new Vector(2.2, 2.75), 0.22, 0.03, -0.6), // reflective paint on rough surface
+        new Barrier(0.15, 0.2, 0.65, 0.65, new Vector(2.1, 2.5), 0.03, 0.25, 0.3), // privacy glass
+        new Barrier(0.7, 0.08, 0.5, 0, new Vector(2.5, 2.1), 0.03, 0.23, -1.2), // tinted glass
       ],
     }
 
     let player = {
       pos: new Vector(game.width / 2, game.height / 2),
+      prevPos: new Vector(game.width / 2, game.height / 2),
       vel: new Vector(0, 0),
-      speed: 0.01,
+      speed: 0.005,
       radius: 0.02,
       maxBrightness: 0.55,
-      laserConfig: {
-        count: 30,
-        spread: 0.025,
+      /*laserConfig: {
+        count: 3,
+        spread: 0.01,
         magnitude: 0.04,
-        speed: 0.025,
-      }
+        speed: 0.02,
+      },*/
+      laserConfig: {
+        count: 100,
+        spread: 1,
+        magnitude: 0.05,
+        speed: 0.01,
+      },
     }
 
     const MAX_BARRIERS = 32
@@ -123,6 +132,7 @@
     let keys = {}
     let mouse = { clientX: 0, clientY: 0, down: false }
 
+    const RENDER_RES = 900
     const renderer = new THREE.WebGLRenderer({
       canvas,
       antialias: false,
@@ -131,7 +141,7 @@
       stencil: false
     })
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5))
-    renderer.setSize(900, 900, false)
+    renderer.setSize(RENDER_RES, RENDER_RES, false)
     renderer.autoClear = false
 
     const scene = new THREE.Scene()
@@ -391,7 +401,7 @@
         float light = limitBrightness(rawLight, uMaxBrightness);
         vec3 col = vec3(1.0, 0.94, 0.80) * light;
 
-        for (int i = 0; i < ${MAX_BARRIERS}; i++) {
+                for (int i = 0; i < ${MAX_BARRIERS}; i++) {
           if (i >= uBarrierCount) break;
 
           vec4 geom = uBarrierGeom[i];
@@ -399,31 +409,60 @@
           vec2 cs = uBarrierTrig[i];
           float refl = props.y;
           float trans = props.z;
+          float rough = props.w;
           float absorb = max(0.0, 1.0 - refl - trans);
 
-          vec2 localP = rotateInvCached(worldPos - geom.xy, cs);
-          vec2 d = abs(localP) - geom.zw;
+          vec2 localPos = rotateInvCached(worldPos - geom.xy, cs);
+          vec2 d = abs(localPos) - geom.zw;
 
-          if (d.x <= 0.0 && d.y <= 0.0) {
-            vec2 edgeNormalLocal = vec2(0.0);
-            if (d.x > d.y) edgeNormalLocal.x = localP.x > 0.0 ? 1.0 : -1.0;
-            else edgeNormalLocal.y = localP.y > 0.0 ? 1.0 : -1.0;
+                    if (d.x <= 0.0 && d.y <= 0.0) {
+            if (length(worldPos - uPlayerPos) > 1.45) {
+              break;
+            }
 
-            vec2 edgeWorld = geom.xy + rotateCached(localP - edgeNormalLocal * (max(d.x, d.y) - 0.004), cs);
-            float surfaceLight = limitBrightness(computePixelLighting(edgeWorld, 0.5), uMaxBrightness);
+            // Raycast from interior pixel toward the player to exit the front face cleanly
+            vec2 localPlayer = rotateInvCached(uPlayerPos - geom.xy, cs);
+            vec2 toPlayer = localPlayer - localPos;
 
-            vec3 matColor = vec3(refl, trans, absorb) * 0.65 + vec3(surfaceLight * 0.35);
-            float alpha = 0.35 + (1.0 - trans) * 0.55;
+            float tx = abs(toPlayer.x) > 1e-6
+              ? ((toPlayer.x > 0.0 ? geom.z : -geom.z) - localPos.x) / toPlayer.x
+              : 1e6;
+            float ty = abs(toPlayer.y) > 1e-6
+              ? ((toPlayer.y > 0.0 ? geom.w : -geom.w) - localPos.y) / toPlayer.y
+              : 1e6;
 
-            float edgeDist = max(d.x, d.y);
-            if (edgeDist > -0.002) {
-              vec3 borderCol = vec3(0.3 + surfaceLight * 0.65);
-              col = mix(col, borderCol, 0.9);
-            } else {
-              col = mix(col, matColor, alpha);
+            float tExit = max(0.0, min(tx, ty));
+            vec2 edgeLocal = localPos + toPlayer * tExit + normalize(toPlayer + vec2(1e-6)) * 0.002;
+            vec2 surfaceWorld = geom.xy + rotateCached(edgeLocal, cs);
+
+            // Sample lighting right outside the front face (no self-shadowing, no corner bevels)
+            float pixelLight = computePixelLighting(surfaceWorld, 0.0);
+            float surfaceLight = limitBrightness(pixelLight, uMaxBrightness);
+
+            // Unlit/shadowed parts of the barrier evaluate to 0.0 visibility and vanish cleanly
+            float visibility = smoothstep(0.005, 0.08, surfaceLight);
+
+            if (visibility > 0.0) {
+              vec3 baseMat = vec3(
+                (1.0 - absorb) * (1.0 - refl),
+                (1.0 - absorb) * (1.0 - refl) * 2.0 + rough,
+                refl + (1.0 - absorb) * (1.0 - refl)
+              );
+              vec3 matColor = baseMat * (0.2 + surfaceLight * 1.4) * visibility;
+              float alpha = (1.0 - trans * 0.6) * visibility;
+
+              float edgeDist = max(d.x, d.y);
+              float borderMask = smoothstep(-0.003, -0.001, edgeDist);
+              vec3 borderCol = vec3(surfaceLight * 1.6) * visibility;
+
+              vec3 finalBarrierCol = mix(matColor, borderCol, borderMask * 0.9);
+              col = mix(col, finalBarrierCol, mix(alpha, visibility, borderMask));
             }
           }
+
+
         }
+
 
         float playerDist = length(worldPos - uPlayerPos);
         if (playerDist < uPlayerRadius) {
@@ -456,7 +495,7 @@
     quad.frustumCulled = false
     scene.add(quad)
 
-    // --- GPU LINE SEGMENT LASER RENDERING (PREVIOUS -> CURRENT POSITIONS) ---
+    // --- GPU LINE SEGMENT LASER RENDERING (ACCUMULATED INTO HALF-FLOAT HDR TARGET) ---
     const laserScene = new THREE.Scene()
     const laserPositions = new Float32Array(MAX_LASERS * 2 * 3)
     const laserAlphas = new Float32Array(MAX_LASERS * 2)
@@ -486,10 +525,11 @@
         }
       `,
       fragmentShader: `
-        precision mediump float;
+        precision highp float;
         varying float vAlpha;
         void main() {
-          gl_FragColor = vec4(1.0, 0.22, 0.22, vAlpha);
+          // Output un-clamped HDR energy into HalfFloat render target
+          gl_FragColor = vec4(vec3(1.0, 0.22, 0.20) * vAlpha, 1.0);
         }
       `,
       transparent: true,
@@ -501,6 +541,138 @@
     const laserLines = new THREE.LineSegments(laserGeometry, laserMaterial)
     laserLines.frustumCulled = false
     laserScene.add(laserLines)
+
+    // --- DUAL-KAWASE PYRAMID BLOOM PIPELINE ---
+    function createBloomTarget(w, h) {
+      return new THREE.WebGLRenderTarget(w, h, {
+        type: THREE.HalfFloatType,
+        format: THREE.RGBAFormat,
+        minFilter: THREE.LinearFilter,
+        magFilter: THREE.LinearFilter,
+        depthBuffer: false,
+        stencilBuffer: false,
+      })
+    }
+
+    const laserHDRTarget = createBloomTarget(RENDER_RES, RENDER_RES)
+    const kawaseDown = [
+      createBloomTarget(450, 450),
+      createBloomTarget(225, 225),
+      createBloomTarget(112, 112),
+      createBloomTarget(56, 56),
+    ]
+    const kawaseUp = [
+      createBloomTarget(112, 112),
+      createBloomTarget(225, 225),
+      createBloomTarget(450, 450),
+      createBloomTarget(RENDER_RES, RENDER_RES),
+    ]
+
+    const postVert = `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = vec4(position, 1.0);
+      }
+    `
+
+    const kawaseDownMaterial = new THREE.ShaderMaterial({
+      uniforms: {
+        uTex: { value: null },
+        uHalfPixel: { value: new THREE.Vector2() },
+      },
+      vertexShader: postVert,
+      fragmentShader: `
+        precision highp float;
+        uniform sampler2D uTex;
+        uniform vec2 uHalfPixel;
+        varying vec2 vUv;
+        void main() {
+          vec4 sum = texture2D(uTex, vUv) * 4.0;
+          sum += texture2D(uTex, vUv - uHalfPixel);
+          sum += texture2D(uTex, vUv + uHalfPixel);
+          sum += texture2D(uTex, vUv + vec2(uHalfPixel.x, -uHalfPixel.y));
+          sum += texture2D(uTex, vUv - vec2(uHalfPixel.x, -uHalfPixel.y));
+          gl_FragColor = sum / 8.0;
+        }
+      `,
+      depthTest: false,
+      depthWrite: false,
+    })
+
+    const kawaseUpMaterial = new THREE.ShaderMaterial({
+      uniforms: {
+        uTex: { value: null },
+        uHalfPixel: { value: new THREE.Vector2() },
+      },
+      vertexShader: postVert,
+      fragmentShader: `
+        precision highp float;
+        uniform sampler2D uTex;
+        uniform vec2 uHalfPixel;
+        varying vec2 vUv;
+        void main() {
+          vec4 sum = texture2D(uTex, vUv + vec2(-uHalfPixel.x * 2.0, 0.0));
+          sum += texture2D(uTex, vUv + vec2(-uHalfPixel.x, uHalfPixel.y)) * 2.0;
+          sum += texture2D(uTex, vUv + vec2(0.0, uHalfPixel.y * 2.0));
+          sum += texture2D(uTex, vUv + vec2(uHalfPixel.x, uHalfPixel.y)) * 2.0;
+          sum += texture2D(uTex, vUv + vec2(uHalfPixel.x * 2.0, 0.0));
+          sum += texture2D(uTex, vUv + vec2(uHalfPixel.x, -uHalfPixel.y)) * 2.0;
+          sum += texture2D(uTex, vUv + vec2(0.0, -uHalfPixel.y * 2.0));
+          sum += texture2D(uTex, vUv + vec2(-uHalfPixel.x, -uHalfPixel.y)) * 2.0;
+          gl_FragColor = sum / 12.0;
+        }
+      `,
+      depthTest: false,
+      depthWrite: false,
+    })
+
+    const bloomCompositeMaterial = new THREE.ShaderMaterial({
+      uniforms: {
+        uBase: { value: laserHDRTarget.texture },
+        uBloom: { value: kawaseUp[kawaseUp.length - 1].texture },
+        uBloomStrength: { value: 1.8 },
+      },
+      vertexShader: postVert,
+      fragmentShader: `
+        precision highp float;
+        uniform sampler2D uBase;
+        uniform sampler2D uBloom;
+        uniform float uBloomStrength;
+        varying vec2 vUv;
+
+        vec3 hdrToDisplay(vec3 hdr) {
+          float lum = max(hdr.r, max(hdr.g, hdr.b));
+          // White-hot core shift when many lasers overlap
+          vec3 hotColor = mix(hdr, vec3(1.0, 0.95, 0.88) * lum, smoothstep(0.8, 12.0, lum) * 0.85);
+          // Reinhard tone compression
+          return hotColor / (1.0 + hotColor * 0.55);
+        }
+
+        void main() {
+          vec3 base = texture2D(uBase, vUv).rgb;
+          vec3 bloom = texture2D(uBloom, vUv).rgb * uBloomStrength;
+          vec3 mapped = hdrToDisplay(base + bloom);
+          gl_FragColor = vec4(mapped, 1.0);
+        }
+      `,
+      transparent: true,
+      blending: THREE.AdditiveBlending,
+      depthTest: false,
+      depthWrite: false,
+    })
+
+    const postScene = new THREE.Scene()
+    const postQuad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), kawaseDownMaterial)
+    postQuad.frustumCulled = false
+    postScene.add(postQuad)
+
+    function renderPostPass(target, mat) {
+      postQuad.material = mat
+      renderer.setRenderTarget(target)
+      renderer.clear()
+      renderer.render(postScene, camera)
+    }
 
     function getCamera() {
       return {
@@ -514,13 +686,15 @@
       const cam = getCamera()
       const targetX = cam.x + (mouse.clientX - rect.left) / rect.width
       const targetY = cam.y + (mouse.clientY - rect.top) / rect.height
-      const baseAngle = Math.atan2(targetY - player.pos.y, targetX - player.pos.x)
       const count = player.laserConfig.count
       const spread = player.laserConfig.spread
       const speed = player.laserConfig.speed
       const magPerLaser = Math.min(1.0, (player.laserConfig.magnitude / count) * 1000.0)
-      const px = player.pos.x
-      const py = player.pos.y
+
+      const curX = player.pos.x
+      const curY = player.pos.y
+      const prevX = player.prevPos.x
+      const prevY = player.prevPos.y
 
       for (let i = 0; i < count; i++) {
         let idx
@@ -530,13 +704,29 @@
           idx = ringHead
           ringHead = (ringHead + 1) & (MAX_LASERS - 1)
         }
+
+        const t = Math.random() // 0 = end of frame (now), 1 = start of frame
+
+        // 1. Interpolate player position at time (1 - t)
+        const originX = curX + (prevX - curX) * t
+        const originY = curY + (prevY - curY) * t
+
+        // 2. Aim from that interpolated origin toward the cursor
+        const baseAngle = Math.atan2(targetY - originY, targetX - originX)
         const angle = baseAngle + (Math.random() - 0.5) * spread
-        laserX[idx] = px
-        laserY[idx] = py
-        laserPrevX[idx] = px
-        laserPrevY[idx] = py
-        laserVx[idx] = Math.cos(angle) * speed
-        laserVy[idx] = Math.sin(angle) * speed
+        const vx = Math.cos(angle) * speed
+        const vy = Math.sin(angle) * speed
+
+        // 3. Advance the laser by its elapsed sub-frame time t
+        const startX = originX + vx * t
+        const startY = originY + vy * t
+
+        laserX[idx] = startX
+        laserY[idx] = startY
+        laserPrevX[idx] = startX
+        laserPrevY[idx] = startY
+        laserVx[idx] = vx
+        laserVy[idx] = vy
         laserMag[idx] = magPerLaser
       }
     }
@@ -563,7 +753,11 @@
       })
     }
 
-    function updatePlayer() {
+        function updatePlayer() {
+      // Record position before movement
+      player.prevPos.x = player.pos.x
+      player.prevPos.y = player.pos.y
+
       player.vel.x = 0
       player.vel.y = 0
       if (keys["w"] || keys["arrowup"]) player.vel.y -= 1
@@ -576,6 +770,7 @@
       player.pos.y = Math.max(player.radius, Math.min(game.height - player.radius, player.pos.y))
       if (mouse.down) shootLasers()
     }
+
 
     function removeLaserSwap(i) {
       activeLasers--
@@ -806,9 +1001,49 @@
       updatePlayer()
       updateLasers()
       syncUniforms()
+
+      // 1. Render base scene (2D lighting + barriers + player) to screen
+      renderer.setRenderTarget(null)
       renderer.clear()
       renderer.render(scene, camera)
-      renderer.render(laserScene, camera)
+
+      if (activeLasers > 0) {
+        // 2. Render lasers into un-clamped HalfFloat HDR buffer
+        renderer.setRenderTarget(laserHDRTarget)
+        renderer.clearColor()
+        renderer.render(laserScene, camera)
+
+        // 3. Dual-Kawase downsample pyramid
+        let prevTex = laserHDRTarget.texture
+        let prevW = RENDER_RES
+        let prevH = RENDER_RES
+        for (let i = 0; i < kawaseDown.length; i++) {
+          const dst = kawaseDown[i]
+          kawaseDownMaterial.uniforms.uTex.value = prevTex
+          kawaseDownMaterial.uniforms.uHalfPixel.value.set(0.5 / prevW, 0.5 / prevH)
+          renderPostPass(dst, kawaseDownMaterial)
+          prevTex = dst.texture
+          prevW = dst.width
+          prevH = dst.height
+        }
+
+        // 4. Dual-Kawase upsample pyramid
+        for (let i = 0; i < kawaseUp.length; i++) {
+          const dst = kawaseUp[i]
+          kawaseUpMaterial.uniforms.uTex.value = prevTex
+          kawaseUpMaterial.uniforms.uHalfPixel.value.set(0.5 / prevW, 0.5 / prevH)
+          renderPostPass(dst, kawaseUpMaterial)
+          prevTex = dst.texture
+          prevW = dst.width
+          prevH = dst.height
+        }
+
+        // 5. Tone-map HDR core + bloom and additively composite onto screen
+        postQuad.material = bloomCompositeMaterial
+        renderer.setRenderTarget(null)
+        renderer.render(postScene, camera)
+      }
+
       requestAnimationFrame(animate)
     }
 
