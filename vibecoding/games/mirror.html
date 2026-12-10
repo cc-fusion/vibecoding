@@ -100,10 +100,10 @@
       radius: 0.02,
       maxBrightness: 0.55,
       laserConfig: {
-        count: 300,
+        count: 30,
         spread: 0.025,
         magnitude: 0.04,
-        speed: 0.012,
+        speed: 0.025,
       }
     }
 
@@ -112,6 +112,8 @@
 
     const laserX = new Float32Array(MAX_LASERS)
     const laserY = new Float32Array(MAX_LASERS)
+    const laserPrevX = new Float32Array(MAX_LASERS)
+    const laserPrevY = new Float32Array(MAX_LASERS)
     const laserVx = new Float32Array(MAX_LASERS)
     const laserVy = new Float32Array(MAX_LASERS)
     const laserMag = new Float32Array(MAX_LASERS)
@@ -454,10 +456,10 @@
     quad.frustumCulled = false
     scene.add(quad)
 
-    // --- GPU INSTANCED / POINT SPRITE LASER RENDERING (SUPPORTS 16,384+ LASERS) ---
+    // --- GPU LINE SEGMENT LASER RENDERING (PREVIOUS -> CURRENT POSITIONS) ---
     const laserScene = new THREE.Scene()
-    const laserPositions = new Float32Array(MAX_LASERS * 3)
-    const laserAlphas = new Float32Array(MAX_LASERS)
+    const laserPositions = new Float32Array(MAX_LASERS * 2 * 3)
+    const laserAlphas = new Float32Array(MAX_LASERS * 2)
 
     const laserGeometry = new THREE.BufferGeometry()
     const posAttr = new THREE.BufferAttribute(laserPositions, 3)
@@ -471,30 +473,23 @@
     const laserMaterial = new THREE.ShaderMaterial({
       uniforms: {
         uCam: { value: new THREE.Vector2() },
-        uPointSize: { value: 7.0 * renderer.getPixelRatio() },
       },
       vertexShader: `
         attribute float aAlpha;
         uniform vec2 uCam;
-        uniform float uPointSize;
         varying float vAlpha;
         void main() {
           vAlpha = aAlpha;
           vec2 uv = position.xy - uCam;
           vec2 ndc = vec2(uv.x * 2.0 - 1.0, (1.0 - uv.y) * 2.0 - 1.0);
           gl_Position = vec4(ndc, 0.0, 1.0);
-          gl_PointSize = uPointSize;
         }
       `,
       fragmentShader: `
         precision mediump float;
         varying float vAlpha;
         void main() {
-          vec2 c = gl_PointCoord - 0.5;
-          float d = length(c) * 2.0;
-          if (d > 1.0) discard;
-          float glow = smoothstep(1.0, 0.15, d);
-          gl_FragColor = vec4(1.0, 0.22, 0.22, vAlpha * glow);
+          gl_FragColor = vec4(1.0, 0.22, 0.22, vAlpha);
         }
       `,
       transparent: true,
@@ -503,9 +498,9 @@
       depthWrite: false,
     })
 
-    const laserPoints = new THREE.Points(laserGeometry, laserMaterial)
-    laserPoints.frustumCulled = false
-    laserScene.add(laserPoints)
+    const laserLines = new THREE.LineSegments(laserGeometry, laserMaterial)
+    laserLines.frustumCulled = false
+    laserScene.add(laserLines)
 
     function getCamera() {
       return {
@@ -538,6 +533,8 @@
         const angle = baseAngle + (Math.random() - 0.5) * spread
         laserX[idx] = px
         laserY[idx] = py
+        laserPrevX[idx] = px
+        laserPrevY[idx] = py
         laserVx[idx] = Math.cos(angle) * speed
         laserVy[idx] = Math.sin(angle) * speed
         laserMag[idx] = magPerLaser
@@ -585,6 +582,8 @@
       if (i !== activeLasers) {
         laserX[i] = laserX[activeLasers]
         laserY[i] = laserY[activeLasers]
+        laserPrevX[i] = laserPrevX[activeLasers]
+        laserPrevY[i] = laserPrevY[activeLasers]
         laserVx[i] = laserVx[activeLasers]
         laserVy[i] = laserVy[activeLasers]
         laserMag[i] = laserMag[activeLasers]
@@ -599,77 +598,172 @@
       const gh = game.height
 
       for (let i = activeLasers - 1; i >= 0; i--) {
-        const prevX = laserX[i]
-        const prevY = laserY[i]
-        let vx = laserVx[i]
-        let vy = laserVy[i]
-        const nx = prevX + vx
-        const ny = prevY + vy
+        const curX = laserX[i]
+        const curY = laserY[i]
+        const vx = laserVx[i]
+        const vy = laserVy[i]
 
-        if (nx < 0 || nx > gw || ny < 0 || ny > gh) {
-          removeLaserSwap(i)
-          continue
-        }
+        laserPrevX[i] = curX
+        laserPrevY[i] = curY
 
-        laserX[i] = nx
-        laserY[i] = ny
+        let hitIndex = -1
+        let bestT = 1.0
+        let hitLocalNormalX = 0
+        let hitLocalNormalY = 0
+        let hitLocalVx = 0
+        let hitLocalVy = 0
 
+        // Continuous swept ray-box intersection across the full velocity step
         for (let j = 0; j < objLen; j++) {
           const b = objs[j]
           const cosNeg = b.cosNeg
           const sinNeg = b.sinNeg
-          const bx = b.pos.x
-          const by = b.pos.y
           const hw = b.hw
           const hh = b.hh
 
-          const dx = nx - bx
-          const dy = ny - by
-          const localX = dx * cosNeg - dy * sinNeg
-          const localY = dx * sinNeg + dy * cosNeg
+          const pdx = curX - b.pos.x
+          const pdy = curY - b.pos.y
+          const localOx = pdx * cosNeg - pdy * sinNeg
+          const localOy = pdx * sinNeg + pdy * cosNeg
 
-          if (localX < -hw || localX > hw || localY < -hh || localY > hh) continue
+          const localVx = vx * cosNeg - vy * sinNeg
+          const localVy = vx * sinNeg + vy * cosNeg
 
-          const pdx = prevX - bx
-          const pdy = prevY - by
-          const prevLocalX = pdx * cosNeg - pdy * sinNeg
-          const prevLocalY = pdx * sinNeg + pdy * cosNeg
+          let tmin = 0.0
+          let tmax = bestT
+          let nx = 0
+          let ny = 0
 
-          const insidePrev = prevLocalX >= -hw && prevLocalX <= hw && prevLocalY >= -hh && prevLocalY <= hh
-          if (!insidePrev) {
-            const roll = Math.random()
-            if (roll < b.absorbsion) {
-              removeLaserSwap(i)
-              break
-            } else if (roll < b.absorbsion + b.reflectiveness) {
-              let localVx = vx * cosNeg - vy * sinNeg
-              let localVy = vx * sinNeg + vy * cosNeg
-
-              if (prevLocalX < -hw || prevLocalX > hw) localVx = -localVx
-              if (prevLocalY < -hh || prevLocalY > hh) localVy = -localVy
-
-              const cosPos = b.cosPos
-              const sinPos = b.sinPos
-              let rvx = localVx * cosPos - localVy * sinPos
-              let rvy = localVx * sinPos + localVy * cosPos
-
-              const blur = (Math.random() - 0.5) * b.roughness
-              const bc = Math.cos(blur)
-              const bs = Math.sin(blur)
-              laserVx[i] = rvx * bc - rvy * bs
-              laserVy[i] = rvx * bs + rvy * bc
-              laserX[i] = prevX
-              laserY[i] = prevY
-              break
-            } else {
-              const blur = (Math.random() - 0.5) * b.roughness
-              const bc = Math.cos(blur)
-              const bs = Math.sin(blur)
-              laserVx[i] = vx * bc - vy * bs
-              laserVy[i] = vx * bs + vy * bc
-              break
+          if (Math.abs(localVx) < 1e-9) {
+            if (localOx < -hw || localOx > hw) continue
+          } else {
+            const invVx = 1.0 / localVx
+            let tx1 = (-hw - localOx) * invVx
+            let tx2 = (hw - localOx) * invVx
+            let signX = -1
+            if (tx1 > tx2) {
+              const tmp = tx1
+              tx1 = tx2
+              tx2 = tmp
+              signX = 1
             }
+            if (tx1 > tmin) {
+              tmin = tx1
+              nx = signX
+              ny = 0
+            }
+            if (tx2 < tmax) tmax = tx2
+            if (tmin > tmax) continue
           }
+
+          if (Math.abs(localVy) < 1e-9) {
+            if (localOy < -hh || localOy > hh) continue
+          } else {
+            const invVy = 1.0 / localVy
+            let ty1 = (-hh - localOy) * invVy
+            let ty2 = (hh - localOy) * invVy
+            let signY = -1
+            if (ty1 > ty2) {
+              const tmp = ty1
+              ty1 = ty2
+              ty2 = tmp
+              signY = 1
+            }
+            if (ty1 > tmin) {
+              tmin = ty1
+              nx = 0
+              ny = signY
+            }
+            if (ty2 < tmax) tmax = ty2
+            if (tmin > tmax) continue
+          }
+
+          // Only collide when entering from outside the barrier
+          if (tmin > 0.0 && tmin <= bestT) {
+            bestT = tmin
+            hitIndex = j
+            hitLocalNormalX = nx
+            hitLocalNormalY = ny
+            hitLocalVx = localVx
+            hitLocalVy = localVy
+          }
+        }
+
+        if (hitIndex !== -1) {
+          const b = objs[hitIndex]
+          const hitX = curX + vx * bestT
+          const hitY = curY + vy * bestT
+          const roll = Math.random()
+
+          if (roll < b.absorbsion) {
+            removeLaserSwap(i)
+            continue
+          } else if (roll < b.absorbsion + b.reflectiveness) {
+            const rLocalVx = hitLocalNormalX !== 0 ? -hitLocalVx : hitLocalVx
+            const rLocalVy = hitLocalNormalY !== 0 ? -hitLocalVy : hitLocalVy
+
+            const rvx = rLocalVx * b.cosPos - rLocalVy * b.sinPos
+            const rvy = rLocalVx * b.sinPos + rLocalVy * b.cosPos
+
+            const blur = (Math.random() - 0.5) * b.roughness
+            const bc = Math.cos(blur)
+            const bs = Math.sin(blur)
+            const newVx = rvx * bc - rvy * bs
+            const newVy = rvx * bs + rvy * bc
+
+            const remT = 1.0 - bestT
+            const eps = 1e-5
+            const worldNormalX = hitLocalNormalX * b.cosPos - hitLocalNormalY * b.sinPos
+            const worldNormalY = hitLocalNormalX * b.sinPos + hitLocalNormalY * b.cosPos
+
+            const nextX = hitX + worldNormalX * eps + newVx * remT
+            const nextY = hitY + worldNormalY * eps + newVy * remT
+
+            if (nextX < 0 || nextX > gw || nextY < 0 || nextY > gh) {
+              removeLaserSwap(i)
+              continue
+            }
+
+            laserPrevX[i] = hitX
+            laserPrevY[i] = hitY
+            laserX[i] = nextX
+            laserY[i] = nextY
+            laserVx[i] = newVx
+            laserVy[i] = newVy
+          } else {
+            const blur = (Math.random() - 0.5) * b.roughness
+            const bc = Math.cos(blur)
+            const bs = Math.sin(blur)
+            const newVx = vx * bc - vy * bs
+            const newVy = vx * bs + vy * bc
+
+            const remT = 1.0 - bestT
+            const nextX = hitX + newVx * remT
+            const nextY = hitY + newVy * remT
+
+            if (nextX < 0 || nextX > gw || nextY < 0 || nextY > gh) {
+              removeLaserSwap(i)
+              continue
+            }
+
+            laserPrevX[i] = hitX
+            laserPrevY[i] = hitY
+            laserX[i] = nextX
+            laserY[i] = nextY
+            laserVx[i] = newVx
+            laserVy[i] = newVy
+          }
+        } else {
+          const nextX = curX + vx
+          const nextY = curY + vy
+
+          if (nextX < 0 || nextX > gw || nextY < 0 || nextY > gh) {
+            removeLaserSwap(i)
+            continue
+          }
+
+          laserX[i] = nextX
+          laserY[i] = nextY
         }
       }
     }
@@ -691,14 +785,21 @@
 
       laserMaterial.uniforms.uCam.value.set(cam.x, cam.y)
       for (let i = 0; i < activeLasers; i++) {
-        const i3 = i * 3
-        laserPositions[i3] = laserX[i]
-        laserPositions[i3 + 1] = laserY[i]
-        laserAlphas[i] = laserMag[i]
+        const vIdx = i * 2
+        const pIdx = vIdx * 3
+        const alpha = laserMag[i]
+
+        laserPositions[pIdx] = laserPrevX[i]
+        laserPositions[pIdx + 1] = laserPrevY[i]
+        laserAlphas[vIdx] = alpha
+
+        laserPositions[pIdx + 3] = laserX[i]
+        laserPositions[pIdx + 4] = laserY[i]
+        laserAlphas[vIdx + 1] = alpha
       }
       posAttr.needsUpdate = true
       alphaAttr.needsUpdate = true
-      laserGeometry.setDrawRange(0, activeLasers)
+      laserGeometry.setDrawRange(0, activeLasers * 2)
     }
 
     function animate() {
