@@ -1,0 +1,624 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <title>GPU 2D Raycasting (Three.js Fragment Shader)</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; }
+    body { background: #000; color: #fff; font-family: Arial, sans-serif; }
+    #application {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      width: 100%;
+      height: 100dvh;
+      padding: 12px;
+      background: #000;
+    }
+    #canvas {
+      display: block;
+      width: min(100vh, 100vw);
+      height: auto;
+      aspect-ratio: 1 / 1;
+      flex: 0 1 auto;
+      background: #000;
+      border: 1px solid #222;
+    }
+  </style>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+</head>
+<body>
+  <div id="application">
+    <canvas id="canvas"></canvas>
+  </div>
+  <script>
+    const canvas = document.getElementById("canvas")
+
+    class Vector {
+      constructor(x, y) {
+        this.x = x
+        this.y = y
+      }
+      add(other) { this.x += other.x; this.y += other.y; return this }
+      subtract(other) { this.x -= other.x; this.y -= other.y; return this }
+      multiplyScalar(i) { this.x *= i; this.y *= i; return this }
+      get magnitude() { return Math.hypot(this.x, this.y) }
+      norm() {
+        let m = this.magnitude
+        if (m !== 0) this.multiplyScalar(1 / m)
+        return this
+      }
+      rotate(angle) {
+        let cos = Math.cos(angle)
+        let sin = Math.sin(angle)
+        let nx = this.x * cos - this.y * sin
+        let ny = this.x * sin + this.y * cos
+        this.x = nx
+        this.y = ny
+        return this
+      }
+      copy() { return new Vector(this.x, this.y) }
+    }
+
+    class Barrier {
+      constructor(absorbsion, reflectiveness, transparency, roughness, pos, width, height, rotation) {
+        let sum = absorbsion + reflectiveness + transparency
+        this.absorbsion = absorbsion / sum
+        this.reflectiveness = reflectiveness / sum
+        this.transparency = transparency / sum
+        this.roughness = roughness
+        this.pos = pos
+        this.width = width
+        this.height = height
+        this.rotation = rotation
+      }
+    }
+
+    let game = {
+      width: 5,
+      height: 5,
+      objects: [
+        new Barrier(0.1, 0.85, 0.05, 0.02, new Vector(2.3, 2.3), 0.24, 0.03, 0.4),
+        new Barrier(0.1, 0.15, 0.75, 0.18, new Vector(2.7, 2.5), 0.03, 0.36, -0.2),
+        new Barrier(0.85, 0.1, 0.05, 0.4, new Vector(2.5, 2.8), 0.4, 0.04, 0),
+        new Barrier(0.15, 0.75, 0.1, 0.08, new Vector(2.2, 2.75), 0.22, 0.03, -0.6),
+      ],
+    }
+
+    let player = {
+      pos: new Vector(game.width / 2, game.height / 2),
+      vel: new Vector(0, 0),
+      speed: 0.01,
+      radius: 0.02,
+      maxBrightness: 0.55,
+      laserConfig: {
+        count: 100,
+        spread: 0.02,
+        magnitude: 0.01,
+        speed: 0.01,
+      }
+    }
+
+    let lasers = []
+    let keys = {}
+    let mouse = { clientX: 0, clientY: 0, down: false }
+
+    // --- THREE.JS GPU RAYTRACER SETUP ---
+    const MAX_BARRIERS = 32
+    const MAX_LASERS = 256
+
+    const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: "high-performance" })
+    renderer.setSize(1200, 1200, false)
+
+    const scene = new THREE.Scene()
+    const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1)
+
+    // Pre-allocate uniform arrays
+    const uBarrierGeom = Array.from({ length: MAX_BARRIERS }, () => new THREE.Vector4())
+    const uBarrierProps = Array.from({ length: MAX_BARRIERS }, () => new THREE.Vector4())
+    const uLasers = Array.from({ length: MAX_LASERS }, () => new THREE.Vector3())
+
+    const vertexShader = `
+      varying vec2 vUv;
+      void main() {
+        vUv = vec2(uv.x, 1.0 - uv.y); // Flip Y so (0,0) is top-left like 2D canvas
+        gl_Position = vec4(position, 1.0);
+      }
+    `
+
+    const fragmentShader = `
+      precision highp float;
+
+      varying vec2 vUv;
+
+      uniform vec2 uCam;
+      uniform vec2 uPlayerPos;
+      uniform float uPlayerRadius;
+      uniform float uMaxBrightness;
+      uniform float uTime;
+
+      uniform int uBarrierCount;
+      uniform vec4 uBarrierGeom[${MAX_BARRIERS}];   // xy = pos, z = halfWidth, w = halfHeight
+      uniform vec4 uBarrierProps[${MAX_BARRIERS}];  // x = rotation, y = reflectiveness, z = transparency, w = roughness
+
+      uniform int uLaserCount;
+      uniform vec3 uLasers[${MAX_LASERS}];          // xy = pos, z = alpha
+
+      struct Hit {
+        bool hit;
+        float t;
+        vec2 point;
+        vec2 normal;
+        bool entering;
+        int index;
+      };
+
+      vec2 rotate2D(vec2 v, float a) {
+        float c = cos(a);
+        float s = sin(a);
+        return vec2(v.x * c - v.y * s, v.x * s + v.y * c);
+      }
+
+      float hash(vec2 p) {
+        return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+      }
+
+      // Ray-OBB intersection on GPU
+      Hit intersectBarrier(vec2 origin, vec2 dir, int idx) {
+        Hit res;
+        res.hit = false;
+
+        vec4 geom = uBarrierGeom[idx];
+        float rot = uBarrierProps[idx].x;
+
+        vec2 relOrigin = rotate2D(origin - geom.xy, -rot);
+        vec2 localDir = rotate2D(dir, -rot);
+
+        vec2 invDir = vec2(
+          abs(localDir.x) > 1e-6 ? 1.0 / localDir.x : 1e6,
+          abs(localDir.y) > 1e-6 ? 1.0 / localDir.y : 1e6
+        );
+
+        vec2 t1 = (-geom.zw - relOrigin) * invDir;
+        vec2 t2 = (geom.zw - relOrigin) * invDir;
+
+        vec2 tminVec = min(t1, t2);
+        vec2 tmaxVec = max(t1, t2);
+
+        float tmin = max(tminVec.x, tminVec.y);
+        float tmax = min(tmaxVec.x, tmaxVec.y);
+
+        if (tmin > tmax || tmax < 0.0) return res;
+
+        bool entering = tmin > 1e-5;
+        float hitT = entering ? tmin : tmax;
+        if (hitT <= 1e-5) return res;
+
+        vec2 localNormal = vec2(0.0);
+        if (entering) {
+          if (tminVec.x > tminVec.y) {
+            localNormal.x = localDir.x > 0.0 ? -1.0 : 1.0;
+          } else {
+            localNormal.y = localDir.y > 0.0 ? -1.0 : 1.0;
+          }
+        } else {
+          if (tmaxVec.x < tmaxVec.y) {
+            localNormal.x = localDir.x > 0.0 ? 1.0 : -1.0;
+          } else {
+            localNormal.y = localDir.y > 0.0 ? 1.0 : -1.0;
+          }
+        }
+
+        res.hit = true;
+        res.t = hitT;
+        res.point = origin + dir * hitT;
+        res.normal = rotate2D(localNormal, rot);
+        res.entering = entering;
+        res.index = idx;
+        return res;
+      }
+
+      Hit traceScene(vec2 origin, vec2 dir, float maxDist) {
+        Hit closest;
+        closest.hit = false;
+        closest.t = maxDist;
+
+        for (int i = 0; i < ${MAX_BARRIERS}; i++) {
+          if (i >= uBarrierCount) break;
+          Hit h = intersectBarrier(origin, dir, i);
+          if (h.hit && h.t < closest.t) {
+            closest = h;
+          }
+        }
+        return closest;
+      }
+
+      // Trace a single path from pixel P back toward the light source (player)
+      // Returns accumulated light intensity reaching worldPos
+      float computePixelLighting(vec2 worldPos, float seedOffset) {
+        vec2 toPlayer = uPlayerPos - worldPos;
+        float distToPlayer = length(toPlayer);
+        float maxLightDist = 1.45;
+
+        if (distToPlayer > maxLightDist) return 0.0;
+
+        float totalLight = 0.0;
+
+        // 1. Direct Visibility + Transmission (Transparency) from Player to Pixel
+        vec2 dirToLight = toPlayer / max(distToPlayer, 1e-6);
+        vec2 curOrigin = worldPos;
+        float remaining = distToPlayer;
+        float throughput = 1.0;
+
+        for (int step = 0; step < 6; step++) {
+          Hit h = traceScene(curOrigin, dirToLight, remaining - 1e-4);
+          if (!h.hit) {
+            // Unobstructed path to player
+            float falloff = pow(max(0.0, 1.0 - distToPlayer / maxLightDist), 1.6);
+            totalLight += throughput * falloff;
+            break;
+          }
+
+          vec4 props = uBarrierProps[h.index];
+          float transparency = props.z;
+          float roughness = props.w;
+
+          if (transparency <= 0.01) {
+            throughput = 0.0;
+            break;
+          }
+
+          // Roughness blurs transmitted light through frosted barriers
+          float jitter = (hash(worldPos * 100.0 + vec2(float(step), seedOffset)) - 0.5) * roughness * 0.35;
+          dirToLight = rotate2D(dirToLight, jitter);
+
+          throughput *= transparency;
+          remaining -= h.t;
+          curOrigin = h.point + dirToLight * 1e-4;
+        }
+
+        // 2. Reflections off Reflective Barriers (1-bounce specular/rough mirror paths)
+        for (int i = 0; i < ${MAX_BARRIERS}; i++) {
+          if (i >= uBarrierCount) break;
+
+          vec4 geom = uBarrierGeom[i];
+          vec4 props = uBarrierProps[i];
+          float rot = props.x;
+          float refl = props.y;
+          float rough = props.w;
+
+          if (refl <= 0.02) continue;
+
+          // Mirror the player's position across each of the barrier's 4 edges to find exact reflection points
+          vec2 localPlayer = rotate2D(uPlayerPos - geom.xy, -rot);
+          vec2 localPixel = rotate2D(worldPos - geom.xy, -rot);
+
+          // Check all 4 faces of the box
+          for (int face = 0; face < 4; face++) {
+            vec2 mirroredLocalPlayer = localPlayer;
+            vec2 localFaceNormal = vec2(0.0);
+
+            if (face == 0 && localPixel.x > geom.z && localPlayer.x > geom.z) {
+              mirroredLocalPlayer.x = 2.0 * geom.z - localPlayer.x;
+              localFaceNormal = vec2(1.0, 0.0);
+            } else if (face == 1 && localPixel.x < -geom.z && localPlayer.x < -geom.z) {
+              mirroredLocalPlayer.x = -2.0 * geom.z - localPlayer.x;
+              localFaceNormal = vec2(-1.0, 0.0);
+            } else if (face == 2 && localPixel.y > geom.w && localPlayer.y > geom.w) {
+              mirroredLocalPlayer.y = 2.0 * geom.w - localPlayer.y;
+              localFaceNormal = vec2(0.0, 1.0);
+            } else if (face == 3 && localPixel.y < -geom.w && localPlayer.y < -geom.w) {
+              mirroredLocalPlayer.y = -2.0 * geom.w - localPlayer.y;
+              localFaceNormal = vec2(0.0, -1.0);
+            } else {
+              continue;
+            }
+
+            // Apply subtle roughness perturbation to the virtual image
+            float rJitter = (hash(worldPos * 200.0 + vec2(float(face), seedOffset)) - 0.5) * rough * 0.25;
+            vec2 rayDirLocal = normalize(mirroredLocalPlayer - localPixel);
+            rayDirLocal = rotate2D(rayDirLocal, rJitter);
+
+            // Find where the ray from pixel hits this face's plane
+            float tPlane = -1.0;
+            if (face == 0) tPlane = (geom.z - localPixel.x) / rayDirLocal.x;
+            if (face == 1) tPlane = (-geom.z - localPixel.x) / rayDirLocal.x;
+            if (face == 2) tPlane = (geom.w - localPixel.y) / rayDirLocal.y;
+            if (face == 3) tPlane = (-geom.w - localPixel.y) / rayDirLocal.y;
+
+            if (tPlane <= 0.0) continue;
+
+            vec2 hitLocal = localPixel + rayDirLocal * tPlane;
+
+            // Check if the bounce point actually lies within the barrier's segment bounds
+            bool onSegment = (face < 2)
+              ? (abs(hitLocal.y) <= geom.w)
+              : (abs(hitLocal.x) <= geom.z);
+
+            if (!onSegment) continue;
+
+            vec2 bounceWorld = geom.xy + rotate2D(hitLocal, rot);
+            vec2 bounceNormal = rotate2D(localFaceNormal, rot);
+
+            float d1 = length(bounceWorld - worldPos);
+            float d2 = length(uPlayerPos - bounceWorld);
+            float totalReflDist = d1 + d2;
+
+            if (totalReflDist > maxLightDist) continue;
+
+            // Verify both legs of the reflection are unoccluded
+            Hit leg1 = traceScene(worldPos, normalize(bounceWorld - worldPos), d1 - 1e-3);
+            if (leg1.hit) continue;
+
+            Hit leg2 = traceScene(bounceWorld + bounceNormal * 1e-4, normalize(uPlayerPos - bounceWorld), d2 - 1e-3);
+            if (leg2.hit) continue;
+
+            float falloff = pow(max(0.0, 1.0 - totalReflDist / maxLightDist), 1.6);
+            // Rough surfaces spread light over a wider area, reducing peak specular brightness
+            float roughAtten = 1.0 / (1.0 + rough * 4.0);
+            totalLight += refl * falloff * roughAtten * 0.85;
+          }
+        }
+
+        return totalLight;
+      }
+
+      // Soft roll-off tone mapping so overlapping direct + reflected light never blows out
+      float limitBrightness(float rawLight, float maxVal) {
+        return (rawLight / (1.0 + rawLight / maxVal));
+      }
+
+      void main() {
+        vec2 worldPos = uCam + vUv;
+
+        // 4x multisampling per pixel for silky-smooth rough reflections & soft shadow edges
+        float rawLight = 0.0;
+        rawLight += computePixelLighting(worldPos, 0.13);
+        rawLight += computePixelLighting(worldPos, 0.47);
+        rawLight += computePixelLighting(worldPos, 0.79);
+        rawLight += computePixelLighting(worldPos, 0.93);
+        rawLight *= 0.25;
+
+        // Asymptotically cap light intensity below uMaxBrightness
+        float light = limitBrightness(rawLight, uMaxBrightness);
+
+        // Warm light color
+        vec3 col = vec3(1.0, 0.94, 0.80) * light;
+
+        // Render Barriers on top
+        for (int i = 0; i < ${MAX_BARRIERS}; i++) {
+          if (i >= uBarrierCount) break;
+
+          vec4 geom = uBarrierGeom[i];
+          vec4 props = uBarrierProps[i];
+          float rot = props.x;
+          float refl = props.y;
+          float trans = props.z;
+          float absorb = max(0.0, 1.0 - refl - trans);
+
+          vec2 localP = rotate2D(worldPos - geom.xy, -rot);
+          vec2 d = abs(localP) - geom.zw;
+
+          if (d.x <= 0.0 && d.y <= 0.0) {
+            // Sample light just outside the barrier's nearest edge to illuminate its surface
+            vec2 edgeNormalLocal = vec2(0.0);
+            if (d.x > d.y) edgeNormalLocal.x = localP.x > 0.0 ? 1.0 : -1.0;
+            else edgeNormalLocal.y = localP.y > 0.0 ? 1.0 : -1.0;
+
+            vec2 edgeWorld = geom.xy + rotate2D(localP - edgeNormalLocal * (max(d.x, d.y) - 0.004), rot);
+            float surfaceLight = limitBrightness(computePixelLighting(edgeWorld, 0.5), uMaxBrightness);
+
+            vec3 matColor = vec3(refl, trans, absorb) * 0.65 + vec3(surfaceLight * 0.35);
+            float alpha = 0.35 + (1.0 - trans) * 0.55;
+
+            // Crisp border outline
+            float edgeDist = max(d.x, d.y);
+            if (edgeDist > -0.002) {
+              vec3 borderCol = vec3(0.3 + surfaceLight * 0.65);
+              col = mix(col, borderCol, 0.9);
+            } else {
+              col = mix(col, matColor, alpha);
+            }
+          }
+        }
+
+        // Render Laser Particles
+        for (int i = 0; i < ${MAX_LASERS}; i++) {
+          if (i >= uLaserCount) break;
+          vec3 l = uLasers[i];
+          float d = length(worldPos - l.xy);
+          if (d < 0.003) {
+            float glow = smoothstep(0.003, 0.0005, d);
+            col += vec3(1.0, 0.22, 0.22) * l.z * glow;
+          }
+        }
+
+        // Render Player
+        float playerDist = length(worldPos - uPlayerPos);
+        if (playerDist < uPlayerRadius) {
+          float aa = smoothstep(uPlayerRadius, uPlayerRadius - 0.0015, playerDist);
+          col = mix(col, vec3(1.0), aa);
+        }
+
+        gl_FragColor = vec4(col, 1.0);
+      }
+    `
+
+    const material = new THREE.ShaderMaterial({
+      uniforms: {
+        uCam: { value: new THREE.Vector2() },
+        uPlayerPos: { value: new THREE.Vector2() },
+        uPlayerRadius: { value: player.radius },
+        uMaxBrightness: { value: player.maxBrightness },
+        uTime: { value: 0 },
+        uBarrierCount: { value: 0 },
+        uBarrierGeom: { value: uBarrierGeom },
+        uBarrierProps: { value: uBarrierProps },
+        uLaserCount: { value: 0 },
+        uLasers: { value: uLasers },
+      },
+      vertexShader,
+      fragmentShader,
+    })
+
+    const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), material)
+    scene.add(quad)
+
+    function getCamera() {
+      return {
+        x: Math.max(0, Math.min(game.width - 1, player.pos.x - 0.5)),
+        y: Math.max(0, Math.min(game.height - 1, player.pos.y - 0.5)),
+      }
+    }
+
+    function shootLasers() {
+      let rect = canvas.getBoundingClientRect()
+      let cam = getCamera()
+      let targetX = cam.x + (mouse.clientX - rect.left) / rect.width
+      let targetY = cam.y + (mouse.clientY - rect.top) / rect.height
+      let baseAngle = Math.atan2(targetY - player.pos.y, targetX - player.pos.x)
+      let magPerLaser = player.laserConfig.magnitude / player.laserConfig.count
+      for (let i = 0; i < player.laserConfig.count; i++) {
+        if (lasers.length >= MAX_LASERS) lasers.shift()
+        let angle = baseAngle + (Math.random() - 0.5) * player.laserConfig.spread
+        let pos = player.pos.copy()
+        let vel = new Vector(Math.cos(angle), Math.sin(angle)).multiplyScalar(player.laserConfig.speed)
+        let mag = magPerLaser
+        lasers.push({ pos, vel, mag })
+      }
+    }
+
+    function initListeners() {
+      addEventListener("keydown", (e) => {
+        keys[e.key.toLowerCase()] = true
+      })
+      addEventListener("keyup", (e) => {
+        keys[e.key.toLowerCase()] = false
+      })
+      window.addEventListener("mousedown", (e) => {
+        mouse.clientX = e.clientX
+        mouse.clientY = e.clientY
+        mouse.down = true
+        shootLasers()
+      })
+      window.addEventListener("mousemove", (e) => {
+        mouse.clientX = e.clientX
+        mouse.clientY = e.clientY
+      })
+      window.addEventListener("mouseup", (e) => {
+        mouse.down = false
+      })
+    }
+
+    function updatePlayer() {
+      player.vel = new Vector(0, 0)
+      if (keys["w"] || keys["arrowup"]) player.vel.y -= 1
+      if (keys["s"] || keys["arrowdown"]) player.vel.y += 1
+      if (keys["a"] || keys["arrowleft"]) player.vel.x -= 1
+      if (keys["d"] || keys["arrowright"]) player.vel.x += 1
+      player.vel.norm().multiplyScalar(player.speed)
+      player.pos.add(player.vel)
+      player.pos.x = Math.max(player.radius, Math.min(game.width - player.radius, player.pos.x))
+      player.pos.y = Math.max(player.radius, Math.min(game.height - player.radius, player.pos.y))
+      if (mouse.down) shootLasers()
+    }
+
+    function updateLasers() {
+      for (let i = lasers.length - 1; i >= 0; i--) {
+        let l = lasers[i]
+        let prevPos = l.pos.copy()
+        l.pos.add(l.vel)
+        if (l.pos.x < 0 || l.pos.x > game.width || l.pos.y < 0 || l.pos.y > game.height) {
+          lasers.splice(i, 1)
+          continue
+        }
+        for (let b of game.objects) {
+          let cos = Math.cos(-b.rotation)
+          let sin = Math.sin(-b.rotation)
+          let dx = l.pos.x - b.pos.x
+          let dy = l.pos.y - b.pos.y
+          let localX = dx * cos - dy * sin
+          let localY = dx * sin + dy * cos
+
+          let pdx = prevPos.x - b.pos.x
+          let pdy = prevPos.y - b.pos.y
+          let prevLocalX = pdx * cos - pdy * sin
+          let prevLocalY = pdx * sin + pdy * cos
+
+          let hw = b.width / 2
+          let hh = b.height / 2
+
+          let insideNow = Math.abs(localX) <= hw && Math.abs(localY) <= hh
+          let insidePrev = Math.abs(prevLocalX) <= hw && Math.abs(prevLocalY) <= hh
+
+          if (insideNow && !insidePrev) {
+            let roll = Math.random()
+            if (roll < b.absorbsion) {
+              lasers.splice(i, 1)
+              break
+            } else if (roll < b.absorbsion + b.reflectiveness) {
+              let vCos = Math.cos(-b.rotation)
+              let vSin = Math.sin(-b.rotation)
+              let localVx = l.vel.x * vCos - l.vel.y * vSin
+              let localVy = l.vel.x * vSin + l.vel.y * vCos
+
+              if (Math.abs(prevLocalX) > hw) localVx = -localVx
+              if (Math.abs(prevLocalY) > hh) localVy = -localVy
+
+              let wCos = Math.cos(b.rotation)
+              let wSin = Math.sin(b.rotation)
+              l.vel.x = localVx * wCos - localVy * wSin
+              l.vel.y = localVx * wSin + localVy * wCos
+
+              let blur = (Math.random() - 0.5) * b.roughness
+              l.vel.rotate(blur)
+              l.pos = prevPos
+              break
+            } else {
+              let blur = (Math.random() - 0.5) * b.roughness
+              l.vel.rotate(blur)
+              break
+            }
+          }
+        }
+      }
+    }
+
+    function syncUniforms() {
+      let cam = getCamera()
+      material.uniforms.uCam.value.set(cam.x, cam.y)
+      material.uniforms.uPlayerPos.value.set(player.pos.x, player.pos.y)
+      material.uniforms.uMaxBrightness.value = player.maxBrightness
+      material.uniforms.uTime.value = performance.now() * 0.001
+
+      let bCount = Math.min(game.objects.length, MAX_BARRIERS)
+      material.uniforms.uBarrierCount.value = bCount
+      for (let i = 0; i < bCount; i++) {
+        let b = game.objects[i]
+        uBarrierGeom[i].set(b.pos.x, b.pos.y, b.width * 0.5, b.height * 0.5)
+        uBarrierProps[i].set(b.rotation, b.reflectiveness, b.transparency, b.roughness)
+      }
+
+      let lCount = Math.min(lasers.length, MAX_LASERS)
+      material.uniforms.uLaserCount.value = lCount
+      for (let i = 0; i < lCount; i++) {
+        let l = lasers[i]
+        uLasers[i].set(l.pos.x, l.pos.y, Math.min(1.0, l.mag * 1000.0))
+      }
+    }
+
+    function animate() {
+      updatePlayer()
+      updateLasers()
+      syncUniforms()
+      renderer.render(scene, camera)
+      requestAnimationFrame(animate)
+    }
+
+    initListeners()
+    requestAnimationFrame(animate)
+  </script>
+</body>
+</html>
