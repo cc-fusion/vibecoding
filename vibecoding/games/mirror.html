@@ -176,8 +176,18 @@
         count: 100,
         spread: 0.005,
         speed: 0.02,
-        magnitude: 0.1,
-        cooldown: 350, // total power = 0.1/0.35 = 0.28
+        magnitude: 0.2,
+        cooldown: 350, // total power = 0.2/0.35 = 0.57
+        autoFire: true,
+        lastShotTime: -Infinity,
+      },
+      {
+        name: "C",
+        count: 1000,
+        spread: 0.005,
+        speed: 0.02,
+        magnitude: 0.2*8.3,
+        cooldown: -1, // total power = 0.2/0.0166 = 12
         autoFire: true,
         lastShotTime: -Infinity,
       },
@@ -259,7 +269,7 @@
     const laserVx = new Float32Array(MAX_LASERS)
     const laserVy = new Float32Array(MAX_LASERS)
     const laserMag = new Float32Array(MAX_LASERS)
-    const laserOwner = new Int8Array(MAX_LASERS) // -1 = player, >= 0 = enemy index
+    const laserOwner = new Int8Array(MAX_LASERS) // -1 = player, >= 0 = enemy index, -2 = dead enemy, -3 = reflected (hits anyone)
     let activeLasers = 0
     let ringHead = 0
     const enemies = [
@@ -566,7 +576,7 @@
         return (rawLight / (1.0 + rawLight / maxVal));
       }
 
-      void main() {
+            void main() {
         vec2 worldPos = uCam + vUv;
 
         // 2x rotated grid multisampling for high FPS + smooth shadows/reflections
@@ -576,7 +586,17 @@
         rawLight *= 0.5;
 
         float light = limitBrightness(rawLight, uMaxBrightness);
-        vec3 col = vec3(1.0, 0.94, 0.80) * light;
+
+        // --- NEW: Background Grid ---
+        float gridSpacing = 0.1;     // World units per cell (5x5 world = 25x25 grid)
+        float lineThickness = 0.002; // Line width in world units
+        vec2 gridCell = abs(fract(worldPos / gridSpacing - 0.5) - 0.5) * gridSpacing;
+        float distToLine = min(gridCell.x, gridCell.y);
+        float gridMask = 1.0 - smoothstep(lineThickness * 0.5, lineThickness * 1.5, distToLine);
+
+        // Base floor brightness (1.0) vs brighter grid lines (1.35)
+        vec3 floorTint = mix(vec3(1.0), vec3(1.35), gridMask);
+        vec3 col = vec3(1.0, 0.94, 0.80) * light * floorTint;
 
         for (int i = 0; i < ${MAX_BARRIERS}; i++) {
           if (i >= uBarrierCount) break;
@@ -759,13 +779,20 @@
       createBloomTarget(225, 225),
       createBloomTarget(112, 112),
       createBloomTarget(56, 56),
+      createBloomTarget(28, 28), // Added
+      createBloomTarget(14, 14), // Added
+      createBloomTarget(7, 7),   // Added
     ]
     const kawaseUp = [
+      createBloomTarget(14, 14), // Added
+      createBloomTarget(28, 28), // Added
+      createBloomTarget(56, 56), // Added
       createBloomTarget(112, 112),
       createBloomTarget(225, 225),
       createBloomTarget(450, 450),
       createBloomTarget(RENDER_RES, RENDER_RES),
     ]
+
 
     const postVert = `
       varying vec2 vUv;
@@ -779,36 +806,54 @@
       uniforms: {
         uTex: { value: null },
         uHalfPixel: { value: new THREE.Vector2() },
+        uThreshold: { value: 0.0 },
       },
       vertexShader: postVert,
       fragmentShader: `
         precision highp float;
         uniform sampler2D uTex;
         uniform vec2 uHalfPixel;
+        uniform float uThreshold;
         varying vec2 vUv;
+
+        vec3 applyThreshold(vec3 col, float thresh) {
+          if (thresh <= 0.0) return col;
+          float lum = max(col.r, max(col.g, col.b));
+          // Soft knee so there is no harsh ring
+          float soft = smoothstep(thresh * 0.5, thresh * 1.5, lum);
+          return col * soft * max(0.0, (lum - thresh * 0.5) / max(lum, 1e-5));
+        }
+
         void main() {
           vec4 sum = texture2D(uTex, vUv) * 4.0;
           sum += texture2D(uTex, vUv - uHalfPixel);
           sum += texture2D(uTex, vUv + uHalfPixel);
           sum += texture2D(uTex, vUv + vec2(uHalfPixel.x, -uHalfPixel.y));
           sum += texture2D(uTex, vUv - vec2(uHalfPixel.x, -uHalfPixel.y));
-          gl_FragColor = sum / 8.0;
+          vec3 res = (sum / 8.0).rgb;
+          gl_FragColor = vec4(applyThreshold(res, uThreshold), 1.0);
         }
       `,
       depthTest: false,
       depthWrite: false,
     })
 
+
+
     const kawaseUpMaterial = new THREE.ShaderMaterial({
       uniforms: {
-        uTex: { value: null },
+        uTex: { value: null },      // Coarser mip coming up
+        uDetailTex: { value: null }, // Finer mip from downsample pyramid
         uHalfPixel: { value: new THREE.Vector2() },
+        uDetailWeight: { value: 0.65 },
       },
       vertexShader: postVert,
       fragmentShader: `
         precision highp float;
         uniform sampler2D uTex;
+        uniform sampler2D uDetailTex;
         uniform vec2 uHalfPixel;
+        uniform float uDetailWeight;
         varying vec2 vUv;
         void main() {
           vec4 sum = texture2D(uTex, vUv + vec2(-uHalfPixel.x * 2.0, 0.0));
@@ -819,12 +864,17 @@
           sum += texture2D(uTex, vUv + vec2(uHalfPixel.x, -uHalfPixel.y)) * 2.0;
           sum += texture2D(uTex, vUv + vec2(0.0, -uHalfPixel.y * 2.0));
           sum += texture2D(uTex, vUv + vec2(-uHalfPixel.x, -uHalfPixel.y)) * 2.0;
-          gl_FragColor = sum / 12.0;
+
+          vec3 upsampled = (sum / 12.0).rgb;
+          vec3 detail = texture2D(uDetailTex, vUv).rgb;
+          gl_FragColor = vec4(upsampled + detail * uDetailWeight, 1.0);
         }
       `,
       depthTest: false,
       depthWrite: false,
     })
+
+
 
     const bloomCompositeMaterial = new THREE.ShaderMaterial({
       uniforms: {
@@ -850,8 +900,14 @@
 
         void main() {
           vec3 base = texture2D(uBase, vUv).rgb;
-          vec3 bloom = texture2D(uBloom, vUv).rgb * uBloomStrength;
-          vec3 mapped = hdrToDisplay(base + bloom);
+          vec3 bloom = texture2D(uBloom, vUv).rgb;
+
+          // Boost wider/brighter bloom energy non-linearly so high values spread further
+          float bloomLum = max(bloom.r, max(bloom.g, bloom.b));
+          float wideBoost = 1.0 + pow(bloomLum, 0.75) * 1.5; 
+          vec3 expandedBloom = bloom * uBloomStrength * wideBoost;
+
+          vec3 mapped = hdrToDisplay(base + expandedBloom);
           gl_FragColor = vec4(mapped, 1.0);
         }
       `,
@@ -901,7 +957,7 @@
       const count = tool.count
       const spread = tool.spread
       const speed = tool.speed
-      const magPerLaser = Math.min(1.0, (tool.magnitude / count) * 1000.0)
+      const magPerLaser = (tool.magnitude / count) * 1000.0
 
       const curX = player.pos.x
       const curY = player.pos.y
@@ -948,8 +1004,8 @@
       const count = 100
       const spread = 0.2
       const speed = 0.02
-      const mag = 0.01;
-      const magPerLaser = Math.min(1.0, (mag / count) * 1000)
+      const mag = 0.01
+      const magPerLaser = (mag / count) * 1000
       const baseAngle = Math.atan2(player.pos.y - enemy.pos.y, player.pos.x - enemy.pos.x)
 
       for (let i = 0; i < count; i++) {
@@ -977,6 +1033,7 @@
         laserOwner[idx] = enemyIdx
       }
     }
+
 
     function initListeners() {
       addEventListener("keydown", (e) => {
@@ -1088,6 +1145,46 @@
         tryShoot()
       }
     }
+    function hasLineOfSight(ax, ay, bx, by) {
+      const vx = bx - ax
+      const vy = by - ay
+      for (let j = 0; j < game.objects.length; j++) {
+        const b = game.objects[j]
+        if (b.transparency > 0.2) continue // Allow shooting through glass
+
+        const pdx = ax - b.pos.x
+        const pdy = ay - b.pos.y
+        const localOx = pdx * b.cosNeg - pdy * b.sinNeg
+        const localOy = pdx * b.sinNeg + pdy * b.cosNeg
+        const localVx = vx * b.cosNeg - vy * b.sinNeg
+        const localVy = vx * b.sinNeg + vy * b.cosNeg
+
+        let tmin = 0.0, tmax = 1.0
+        if (Math.abs(localVx) < 1e-9) {
+          if (localOx < -b.hw || localOx > b.hw) continue
+        } else {
+          let tx1 = (-b.hw - localOx) / localVx
+          let tx2 = (b.hw - localOx) / localVx
+          if (tx1 > tx2) [tx1, tx2] = [tx2, tx1]
+          tmin = Math.max(tmin, tx1)
+          tmax = Math.min(tmax, tx2)
+          if (tmin > tmax) continue
+        }
+        if (Math.abs(localVy) < 1e-9) {
+          if (localOy < -b.hh || localOy > b.hh) continue
+        } else {
+          let ty1 = (-b.hh - localOy) / localVy
+          let ty2 = (b.hh - localOy) / localVy
+          if (ty1 > ty2) [ty1, ty2] = [ty2, ty1]
+          tmin = Math.max(tmin, ty1)
+          tmax = Math.min(tmax, ty2)
+          if (tmin > tmax) continue
+        }
+        if (tmin > 0.0 && tmin < 1.0) return false
+      }
+      return true
+    }
+
     function updateEnemies(now) {
       for (let i = enemies.length - 1; i >= 0; i--) {
         const e = enemies[i]
@@ -1129,7 +1226,7 @@
         e.pos.x = Math.max(e.radius, Math.min(game.width - e.radius, e.pos.x))
         e.pos.y = Math.max(e.radius, Math.min(game.height - e.radius, e.pos.y))
 
-        if (dist < 1.35 && now - e.lastShotTime >= e.cooldown) {
+        if (dist < 1.35 && now - e.lastShotTime >= e.cooldown && hasLineOfSight(e.pos.x, e.pos.y, player.pos.x, player.pos.y)) {
           shootEnemyLasers(e, i)
           e.lastShotTime = now
         }
@@ -1177,6 +1274,37 @@
       if (t2 >= 0 && t2 <= maxT) return t2
       return -1
     }
+
+    function getLaserBloomRadius(totalEnergy) {
+      const RENDER_RES = 900
+      const baseRadius = 1.5 / RENDER_RES // 0.00167 world units (Down 1 core)
+
+      // Below Down 3 soft-knee start (2.5 * 0.5 = 1.25), only inner mips (Down 0-2) glow
+      if (totalEnergy <= 1.25) {
+        return baseRadius + (totalEnergy / 1.25) * (14.0 / RENDER_RES) // up to ~0.0172 world units
+      }
+
+      // Exact cumulative pixel radii for outer mips unlocked past Down 3 (7x7 -> 900x900)
+      // Energy attenuates ~8x-10x per mip level; log10 maps energy directly to active mip depth
+      const effectiveEnergy = totalEnergy * 1.8 // matches uBloomStrength = 1.8
+      const activeMipDepth = Math.min(4.0, Math.max(0.0, Math.log10(effectiveEnergy / 1.25) * 1.65))
+
+      // Interpolate between Down 2 inner edge (15.5px) and visible outer halo edge (~192px at Up 0)
+      const visiblePixelRadius = 15.5 + (activeMipDepth / 4.0) * (192.34 - 15.5)
+      return visiblePixelRadius / RENDER_RES
+    }
+
+
+    function getEdgeFalloff(ox, oy, vx, vy, t, cx, cy, baseR, extraR) {
+      if (extraR <= 0) return 1.0
+      const hx = ox + vx * t
+      const hy = oy + vy * t
+      const distFromCenter = Math.hypot(hx - cx, hy - cy)
+      // 1.0 inside core (baseR), tapering down to 0.25 at the outer bloom edge
+      const edgeFrac = Math.max(0, Math.min(1, (distFromCenter - baseR) / extraR))
+      return 1.0 - edgeFrac * 0.75
+    }
+
 
     function updateLasers() {
       const objs = game.objects
@@ -1278,20 +1406,36 @@
 
         // Check swept laser segment against player & enemies up to bestT (before any barrier hit)
         const owner = laserOwner[i]
+        const hitRadius = getLaserBloomRadius(laserMag[i])
         let hitPlayer = false
         let hitEnemyIndex = -1
         let entityT = bestT
 
         if (owner !== -1) {
-          const pHit = intersectRayCircle(curX, curY, vx, vy, player.pos.x, player.pos.y, player.radius, entityT)
-          if (pHit >= 0 && pHit <= entityT) {
+          const pHit = intersectRayCircle(
+            curX, curY, vx, vy,
+            player.pos.x, player.pos.y,
+            player.radius + hitRadius,
+            entityT
+          )
+          if (pHit >= 0 && !(pHit > entityT)) {
             entityT = pHit
             hitPlayer = true
+          }
+        } else if (owner === -3) {
+          for (let eIdx = 0; eIdx !== enemies.length; eIdx++) {
+            const e = enemies[eIdx]
+            const tHit = intersectRayCircle(curX, curY, vx, vy, e.pos.x, e.pos.y, e.radius + hitRadius, entityT)
+            if (tHit >= 0 && !(tHit > entityT)) {
+              entityT = tHit
+              hitEnemyIndex = eIdx
+              hitPlayer = false
+            }
           }
         } else {
           for (let eIdx = 0; eIdx < enemies.length; eIdx++) {
             const e = enemies[eIdx]
-            const tHit = intersectRayCircle(curX, curY, vx, vy, e.pos.x, e.pos.y, e.radius, entityT)
+            const tHit = intersectRayCircle(curX, curY, vx, vy, e.pos.x, e.pos.y, e.radius + hitRadius, entityT)
             if (tHit >= 0 && tHit <= entityT) {
               entityT = tHit
               hitEnemyIndex = eIdx
@@ -1311,7 +1455,12 @@
         }
 
         if (hitEnemyIndex !== -1) {
-          enemies[hitEnemyIndex].hp -= laserMag[i] * GLOBAL_DAMAGE_MULTIPLIER
+          const e = enemies[hitEnemyIndex]
+          const baseR = 0.0015
+          const extraR = hitRadius - baseR
+          const falloff = getEdgeFalloff(curX, curY, vx, vy, entityT, e.pos.x, e.pos.y, baseR, extraR)
+          
+          e.hp -= laserMag[i] * GLOBAL_DAMAGE_MULTIPLIER * falloff
           removeLaserSwap(i)
           continue
         }
@@ -1358,6 +1507,7 @@
             laserY[i] = nextY
             laserVx[i] = newVx
             laserVy[i] = newVy
+            laserOwner[i] = -3
           } else {
             const blur = (Math.random() - 0.5) * b.roughness
             const bc = Math.cos(blur)
@@ -1474,16 +1624,23 @@
           const dst = kawaseDown[i]
           kawaseDownMaterial.uniforms.uTex.value = prevTex
           kawaseDownMaterial.uniforms.uHalfPixel.value.set(0.5 / prevW, 0.5 / prevH)
+          // Levels 0, 1, 2 = tight inner glow for all lasers
+          // Levels 3+ = wide outer halo ONLY when pixel energy exceeds threshold
+          kawaseDownMaterial.uniforms.uThreshold.value = (i === 3) ? 2.5 : 0.0
           renderPostPass(dst, kawaseDownMaterial)
           prevTex = dst.texture
           prevW = dst.width
           prevH = dst.height
         }
 
-        // 4. Dual-Kawase upsample pyramid
+        // 4. Dual-Kawase upsample pyramid (combining with finer downsample mips)
         for (let i = 0; i < kawaseUp.length; i++) {
           const dst = kawaseUp[i]
+          const detailIndex = kawaseDown.length - 2 - i
+          const detailTex = detailIndex >= 0 ? kawaseDown[detailIndex].texture : laserHDRTarget.texture
+
           kawaseUpMaterial.uniforms.uTex.value = prevTex
+          kawaseUpMaterial.uniforms.uDetailTex.value = detailTex
           kawaseUpMaterial.uniforms.uHalfPixel.value.set(0.5 / prevW, 0.5 / prevH)
           renderPostPass(dst, kawaseUpMaterial)
           prevTex = dst.texture
