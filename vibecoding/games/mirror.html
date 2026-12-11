@@ -99,6 +99,7 @@
     const hotbarEl = document.getElementById("hotbar")
 
     const GLOBAL_DAMAGE_MULTIPLIER = 0.5
+    const LASER_SPEED = 0.01
 
     class Vector {
       constructor(x, y) {
@@ -186,9 +187,9 @@
         count: 1000,
         spread: 0.005,
         speed: 0.02,
-        magnitude: 0.2*8.3,
-        cooldown: -1, // total power = 0.2/0.0166 = 12
-        autoFire: true,
+        magnitude: 60,
+        cooldown: -1,
+        autoFire: false,
         lastShotTime: -Infinity,
       },
     ]
@@ -779,14 +780,10 @@
       createBloomTarget(225, 225),
       createBloomTarget(112, 112),
       createBloomTarget(56, 56),
-      createBloomTarget(28, 28), // Added
-      createBloomTarget(14, 14), // Added
-      createBloomTarget(7, 7),   // Added
+      createBloomTarget(28, 28),
     ]
     const kawaseUp = [
-      createBloomTarget(14, 14), // Added
-      createBloomTarget(28, 28), // Added
-      createBloomTarget(56, 56), // Added
+      createBloomTarget(56, 56),
       createBloomTarget(112, 112),
       createBloomTarget(225, 225),
       createBloomTarget(450, 450),
@@ -956,7 +953,6 @@
       const targetY = cam.y + (mouse.clientY - rect.top) / rect.height
       const count = tool.count
       const spread = tool.spread
-      const speed = tool.speed
       const magPerLaser = (tool.magnitude / count) * 1000.0
 
       const curX = player.pos.x
@@ -982,8 +978,8 @@
         // 2. Aim from that interpolated origin toward the cursor
         const baseAngle = Math.atan2(targetY - originY, targetX - originX)
         const angle = baseAngle + (Math.random() - 0.5) * spread
-        const vx = Math.cos(angle) * speed
-        const vy = Math.sin(angle) * speed
+        const vx = Math.cos(angle) * LASER_SPEED
+        const vy = Math.sin(angle) * LASER_SPEED
 
         // 3. Advance the laser by its elapsed sub-frame time t
         const startX = originX + vx * t
@@ -1018,10 +1014,12 @@
         }
 
         const angle = baseAngle + (Math.random() - 0.5) * spread
-        const vx = Math.cos(angle) * speed
-        const vy = Math.sin(angle) * speed
-        const startX = enemy.pos.x + Math.cos(angle) * (enemy.radius + 0.003)
-        const startY = enemy.pos.y + Math.sin(angle) * (enemy.radius + 0.003)
+        const vx = Math.cos(angle) * LASER_SPEED
+        const vy = Math.sin(angle) * LASER_SPEED
+        
+        // Spawn directly at enemy center so swept ray-box collision always catches adjacent walls
+        const startX = enemy.pos.x
+        const startY = enemy.pos.y
 
         laserX[idx] = startX
         laserY[idx] = startY
@@ -1150,7 +1148,7 @@
       const vy = by - ay
       for (let j = 0; j < game.objects.length; j++) {
         const b = game.objects[j]
-        if (b.transparency > 0.2) continue // Allow shooting through glass
+        // Removed: if (b.transparency > 0.2) continue
 
         const pdx = ax - b.pos.x
         const pdy = ay - b.pos.y
@@ -1183,6 +1181,123 @@
         if (tmin > 0.0 && tmin < 1.0) return false
       }
       return true
+    }
+
+    function computeDirectLightCPU(x, y) {
+      const dx = player.pos.x - x
+      const dy = player.pos.y - y
+      const dist = Math.hypot(dx, dy)
+      const maxLightDist = 1.45
+      if (dist > maxLightDist) return 0
+
+      let throughput = 1.0
+      for (let j = 0; j < game.objects.length; j++) {
+        const b = game.objects[j]
+        const pdx = x - b.pos.x
+        const pdy = y - b.pos.y
+        const localOx = pdx * b.cosNeg - pdy * b.sinNeg
+        const localOy = pdx * b.sinNeg + pdy * b.cosNeg
+        const localVx = dx * b.cosNeg - dy * b.sinNeg
+        const localVy = dx * b.sinNeg + dy * b.cosNeg
+
+        let tmin = 0.0, tmax = 1.0
+        if (Math.abs(localVx) < 1e-9) {
+          if (localOx < -b.hw || localOx > b.hw) continue
+        } else {
+          let tx1 = (-b.hw - localOx) / localVx
+          let tx2 = (b.hw - localOx) / localVx
+          if (tx1 > tx2) [tx1, tx2] = [tx2, tx1]
+          tmin = Math.max(tmin, tx1)
+          tmax = Math.min(tmax, tx2)
+          if (tmin > tmax) continue
+        }
+        if (Math.abs(localVy) < 1e-9) {
+          if (localOy < -b.hh || localOy > b.hh) continue
+        } else {
+          let ty1 = (-b.hh - localOy) / localVy
+          let ty2 = (b.hh - localOy) / localVy
+          if (ty1 > ty2) [ty1, ty2] = [ty2, ty1]
+          tmin = Math.max(tmin, ty1)
+          tmax = Math.min(tmax, ty2)
+          if (tmin > tmax) continue
+        }
+        if (tmin > 0.0 && tmin < 1.0) {
+          if (b.transparency <= 0.01) return 0
+          throughput *= b.transparency
+        }
+      }
+
+      const falloff = Math.pow(Math.max(0, 1 - dist / maxLightDist), 1.6)
+      return throughput * falloff
+    }
+
+    function isEnemyVisibleOnScreen(e) {
+      // 1. Check if enemy circle is inside the visible camera viewport
+      const cam = getCamera()
+      if (
+        e.pos.x + e.radius < cam.x ||
+        e.pos.x - e.radius > cam.x + 1.0 ||
+        e.pos.y + e.radius < cam.y ||
+        e.pos.y - e.radius > cam.y + 1.0
+      ) {
+        return false
+      }
+
+      // 2. Check if illuminated enough to pass shader smoothstep(0.005, 0.08, surfaceLight)
+      let rawLight = computeDirectLightCPU(e.pos.x, e.pos.y)
+
+      // Also check 1-bounce reflections (so enemies visible in mirrors can shoot)
+      for (let i = 0; i < game.objects.length; i++) {
+        const b = game.objects[i]
+        if (b.reflectiveness <= 0.02) continue
+
+        const lpX = (player.pos.x - b.pos.x) * b.cosNeg - (player.pos.y - b.pos.y) * b.sinNeg
+        const lpY = (player.pos.x - b.pos.x) * b.sinNeg + (player.pos.y - b.pos.y) * b.cosNeg
+        const leX = (e.pos.x - b.pos.x) * b.cosNeg - (e.pos.y - b.pos.y) * b.sinNeg
+        const leY = (e.pos.x - b.pos.x) * b.sinNeg + (e.pos.y - b.pos.y) * b.cosNeg
+
+        for (let face = 0; face < 4; face++) {
+          let mpX = lpX, mpY = lpY
+          if (face === 0 && leX > b.hw && lpX > b.hw) mpX = 2 * b.hw - lpX
+          else if (face === 1 && leX < -b.hw && lpX < -b.hw) mpX = -2 * b.hw - lpX
+          else if (face === 2 && leY > b.hh && lpY > b.hh) mpY = 2 * b.hh - lpY
+          else if (face === 3 && leY < -b.hh && lpY < -b.hh) mpY = -2 * b.hh - lpY
+          else continue
+
+          const dirX = mpX - leX
+          const dirY = mpY - leY
+          const len = Math.hypot(dirX, dirY)
+          if (len < 1e-6) continue
+          const rdx = dirX / len
+          const rdy = dirY / len
+
+          let tPlane = -1
+          if (face === 0) tPlane = (b.hw - leX) / rdx
+          else if (face === 1) tPlane = (-b.hw - leX) / rdx
+          else if (face === 2) tPlane = (b.hh - leY) / rdy
+          else if (face === 3) tPlane = (-b.hh - leY) / rdy
+          if (tPlane <= 0) continue
+
+          const hitX = leX + rdx * tPlane
+          const hitY = leY + rdy * tPlane
+          const onSeg = face < 2 ? Math.abs(hitY) <= b.hh : Math.abs(hitX) <= b.hw
+          if (!onSeg) continue
+
+          const bounceX = b.pos.x + (hitX * b.cosPos - hitY * b.sinPos)
+          const bounceY = b.pos.y + (hitX * b.sinPos + hitY * b.cosPos)
+          const totalDist = Math.hypot(bounceX - e.pos.x, bounceY - e.pos.y) + Math.hypot(player.pos.x - bounceX, player.pos.y - bounceY)
+          if (totalDist > 1.45) continue
+
+          if (hasLineOfSight(e.pos.x, e.pos.y, bounceX, bounceY) && hasLineOfSight(bounceX, bounceY, player.pos.x, player.pos.y)) {
+            const falloff = Math.pow(Math.max(0, 1 - totalDist / 1.45), 1.6)
+            const roughAtten = 1 / (1 + b.roughness * 4)
+            rawLight += b.reflectiveness * falloff * roughAtten * 0.85
+          }
+        }
+      }
+
+      const surfaceLight = rawLight / (1 + rawLight / player.maxBrightness)
+      return surfaceLight > 0.005
     }
 
     function updateEnemies(now) {
@@ -1226,7 +1341,7 @@
         e.pos.x = Math.max(e.radius, Math.min(game.width - e.radius, e.pos.x))
         e.pos.y = Math.max(e.radius, Math.min(game.height - e.radius, e.pos.y))
 
-        if (dist < 1.35 && now - e.lastShotTime >= e.cooldown && hasLineOfSight(e.pos.x, e.pos.y, player.pos.x, player.pos.y)) {
+        if (now - e.lastShotTime >= e.cooldown && isEnemyVisibleOnScreen(e)) {
           shootEnemyLasers(e, i)
           e.lastShotTime = now
         }
@@ -1275,25 +1390,26 @@
       return -1
     }
 
-    function getLaserBloomRadius(totalEnergy) {
-      const RENDER_RES = 900
-      const baseRadius = 1.5 / RENDER_RES // 0.00167 world units (Down 1 core)
+    function getLaserBloomRadius(laserEnergy) {
+      const RENDER_RES = 900;
 
-      // Below Down 3 soft-knee start (2.5 * 0.5 = 1.25), only inner mips (Down 0-2) glow
-      if (totalEnergy <= 1.25) {
-        return baseRadius + (totalEnergy / 1.25) * (14.0 / RENDER_RES) // up to ~0.0172 world units
-      }
+      // 1px line core is ~0.75px radius
+      const corePx = 0.75;
 
-      // Exact cumulative pixel radii for outer mips unlocked past Down 3 (7x7 -> 900x900)
-      // Energy attenuates ~8x-10x per mip level; log10 maps energy directly to active mip depth
-      const effectiveEnergy = totalEnergy * 1.8 // matches uBloomStrength = 1.8
-      const activeMipDepth = Math.min(4.0, Math.max(0.0, Math.log10(effectiveEnergy / 1.25) * 1.65))
+      // Inner glow (Down 0-2): visible tight halo around the beam
+      // Tone-mapped brightness saturates quickly around energy ~ 5-10
+      const innerNorm = (laserEnergy * 1.8) / (1.0 + laserEnergy * 0.99);
+      const innerGlowPx = innerNorm * 5.0; // max +5.0px (total ~5.75px for normal beams)
 
-      // Interpolate between Down 2 inner edge (15.5px) and visible outer halo edge (~192px at Up 0)
-      const visiblePixelRadius = 15.5 + (activeMipDepth / 4.0) * (192.34 - 15.5)
-      return visiblePixelRadius / RENDER_RES
+      // Outer halo (Down 3-4): only unlocks when line energy survives 8x 1D dilution past kneeStart (1.25)
+      // Requires laserEnergy > 10.0 to start expanding
+      const excessEnergy = Math.max(0.0, (laserEnergy / 8.0) - 1.25);
+      const outerHaloPx = excessEnergy > 0.0
+        ? Math.min(22.0, Math.log2(1.0 + excessEnergy * 1.8) * 7.5)
+        : 0.0;
+
+      return (corePx + innerGlowPx + outerHaloPx) / RENDER_RES;
     }
-
 
     function getEdgeFalloff(ox, oy, vx, vy, t, cx, cy, baseR, extraR) {
       if (extraR <= 0) return 1.0
@@ -1411,7 +1527,17 @@
         let hitEnemyIndex = -1
         let entityT = bestT
 
-        if (owner !== -1) {
+        if (owner === -3) {
+          for (let eIdx = 0; eIdx !== enemies.length; eIdx++) {
+            const e = enemies[eIdx]
+            const tHit = intersectRayCircle(curX, curY, vx, vy, e.pos.x, e.pos.y, e.radius + hitRadius, entityT)
+            if (tHit >= 0 && !(tHit > entityT)) {
+              entityT = tHit
+              hitEnemyIndex = eIdx
+              hitPlayer = true
+            }
+          }
+        } else if (owner !== -1) {
           const pHit = intersectRayCircle(
             curX, curY, vx, vy,
             player.pos.x, player.pos.y,
@@ -1421,16 +1547,6 @@
           if (pHit >= 0 && !(pHit > entityT)) {
             entityT = pHit
             hitPlayer = true
-          }
-        } else if (owner === -3) {
-          for (let eIdx = 0; eIdx !== enemies.length; eIdx++) {
-            const e = enemies[eIdx]
-            const tHit = intersectRayCircle(curX, curY, vx, vy, e.pos.x, e.pos.y, e.radius + hitRadius, entityT)
-            if (tHit >= 0 && !(tHit > entityT)) {
-              entityT = tHit
-              hitEnemyIndex = eIdx
-              hitPlayer = false
-            }
           }
         } else {
           for (let eIdx = 0; eIdx < enemies.length; eIdx++) {
